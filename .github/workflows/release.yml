@@ -1,0 +1,38 @@
+name: Windows Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build Windows app
+        run: go tool mygo build ./cmd/shockdock
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: shockdock-windows-amd64
+          path: dist/windows-amd64/
+          if-no-files-found: error

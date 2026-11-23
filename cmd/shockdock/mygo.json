@@ -1,0 +1,11 @@
+{
+    "name": "ShockDock",
+    "slug": "shockdock",
+    "identifier": "com.abtswath.shockdock",
+    "version": "0.1.0",
+    "icon": "../../resources/icon.png",
+    "windows": {
+        "displayName": "ShockDock"
+    },
+    "out": "../../dist"
+}

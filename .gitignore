@@ -1,0 +1,16 @@
+# Build outputs and debugger binaries
+/dist/
+/build/
+.mygo/
+*.exe
+*.test
+*.out
+*.syso
+__debug_bin*
+
+# Local editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
