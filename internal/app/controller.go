@@ -7,16 +7,18 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"shockdock/pkg/ds4"
 )
 
-const idleDisconnectTimeout = 15 * time.Minute
+const idleDisconnectTimeout = defaultIdleDisconnectMinutes * time.Minute
 
 type DeviceController interface {
 	Select(string) error
 	Disconnect(string) error
+	SetIdleDisconnectMinutes(int)
 	Call(string) error
 	Vibrate(string, byte, byte, time.Duration) error
 	Events() <-chan ControllerSnapshot
@@ -80,12 +82,13 @@ type reading struct {
 }
 
 type DS4Controller struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	done     chan struct{}
-	updates  chan ControllerSnapshot
-	commands chan command
-	closeErr error
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan struct{}
+	updates     chan ControllerSnapshot
+	commands    chan command
+	closeErr    error
+	idleTimeout atomic.Int64
 }
 
 func NewController(ctx context.Context) *DS4Controller {
@@ -115,6 +118,10 @@ func (m *DS4Controller) Select(id string) error {
 
 func (m *DS4Controller) Disconnect(id string) error {
 	return m.request(command{id: id, disconnect: true})
+}
+
+func (m *DS4Controller) SetIdleDisconnectMinutes(minutes int) {
+	m.idleTimeout.Store(int64(time.Duration(minutes) * time.Minute))
 }
 
 func (m *DS4Controller) Call(id string) error {
@@ -413,7 +420,11 @@ func (s *controllerSession) checkIdle(now time.Time) {
 	if s.gamepad == nil || !s.snapshot.Connected || s.info.Connection != ds4.Bluetooth || s.snapshot.Input.PowerConnected {
 		return
 	}
-	if now.Sub(s.lastActive) >= idleDisconnectTimeout {
+	timeout := time.Duration(s.manager.idleTimeout.Load())
+	if timeout == 0 {
+		timeout = idleDisconnectTimeout
+	}
+	if now.Sub(s.lastActive) >= timeout {
 		s.disconnect()
 	}
 }

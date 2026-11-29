@@ -45,17 +45,35 @@ func (a *App) header(c *ui.Context) {
 				ui.Column(c).Gap(t.Space(2)).AlignItems(ui.End).Children(func() {
 					a.battery(c)
 					ui.Row(c).Gap(t.Space(2)).Children(func() {
-						ui.Button(c, "呼叫").FontSize(t.Rem(0.85)).Height(t.Space(6.5)).Width(t.Space(16)).
+						ui.Button(c, "呼叫").FontSize(t.Rem(0.85)).Height(t.Space(6.5)).Width(t.Space(20.5)).
 							Disabled(!a.ready()).OnClick(a.call)
-						ui.Button(c, "断开").FontSize(t.Rem(0.85)).Height(t.Space(6.5)).Width(t.Space(16)).
-							Disabled(!a.canDisconnect()).Tooltip("断开蓝牙连接").OnClick(a.disconnect)
+						a.disconnectButton(c)
 					})
 				})
 			})
 			if state.Error != "" {
 				ui.Text(c, state.Error).WidthPercent(100).MaxLines(1).FontSize(t.Rem(0.85)).TextColor(t.Danger)
 			}
+			if a.settingsError != "" {
+				ui.Text(c, a.settingsError).WidthPercent(100).FontSize(t.Rem(0.85)).TextColor(t.Danger)
+			}
 		})
+}
+
+func (a *App) disconnectButton(c *ui.Context) {
+	t := c.Theme()
+	split := ui.SplitButton(c, "断开")
+	split.Group.Height(t.Space(6.5)).Width(t.Space(20.5))
+	split.Button.FontSize(t.Rem(0.85)).Width(t.Space(13)).
+		Disabled(!a.canDisconnect()).Tooltip("断开蓝牙连接").OnClick(a.disconnect)
+	split.Arrow.Label("自动断开时间").PopoverMenuButton(func(menu *ui.Menu) {
+		for _, minutes := range idleDisconnectOptions {
+			label := fmt.Sprintf("%d 分钟", minutes)
+			if menu.Item(label).Checked(minutes == a.settings.AutoDisconnectMinutes).Chosen() {
+				a.setIdleDisconnectMinutes(minutes)
+			}
+		}
+	})
 }
 
 func (a *App) devices(c *ui.Context) {

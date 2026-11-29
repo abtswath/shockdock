@@ -81,6 +81,22 @@ func TestIdleDisconnectAndReconnect(t *testing.T) {
 	}
 }
 
+func TestIdleDisconnectUsesSelectedTimeout(t *testing.T) {
+	s, b, _ := idleSession(t)
+	now := time.Now()
+	s.lastActive = now.Add(-5 * time.Minute)
+	s.manager.SetIdleDisconnectMinutes(10)
+	s.checkIdle(now)
+	if len(b.disconnected) != 0 {
+		t.Fatal("disconnected before the configured timeout")
+	}
+	s.manager.SetIdleDisconnectMinutes(5)
+	s.checkIdle(now)
+	if len(b.disconnected) != 1 {
+		t.Fatal("did not apply the shortened timeout")
+	}
+}
+
 func TestIdleDisconnectSkipsActivePoweredAndUSB(t *testing.T) {
 	for _, mode := range []string{"button", "stick", "touch", "powered", "usb"} {
 		t.Run(mode, func(t *testing.T) {

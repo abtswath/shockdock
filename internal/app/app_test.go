@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -25,6 +26,7 @@ type fakeController struct {
 	called       []string
 	disconnected []string
 	vibrations   []vibrationRequest
+	idleMinutes  int
 	err          error
 }
 
@@ -43,6 +45,10 @@ func (f *fakeController) Disconnect(id string) error {
 	return f.err
 }
 
+func (f *fakeController) SetIdleDisconnectMinutes(minutes int) {
+	f.idleMinutes = minutes
+}
+
 func (f *fakeController) Vibrate(id string, left, right byte, duration time.Duration) error {
 	f.vibrations = append(f.vibrations, vibrationRequest{id, left, right, duration})
 	return f.err
@@ -58,7 +64,7 @@ func (f *fakeController) Close() error {
 
 func testApp() (*App, *fakeController) {
 	fake := &fakeController{}
-	model := &App{controller: fake, strength: 50}
+	model := &App{controller: fake, strength: 50, settings: settings{AutoDisconnectMinutes: defaultIdleDisconnectMinutes}}
 	model.applySnapshot(ControllerSnapshot{
 		Devices: []ds4.DeviceInfo{
 			{ID: "a", Name: "DualShock 4", Serial: "aabbcc112233", Connection: ds4.USB},
@@ -69,6 +75,33 @@ func testApp() (*App, *fakeController) {
 		Input:     ds4.InputState{Valid: true, BatteryKnown: true, BatteryPercent: 65},
 	})
 	return model, fake
+}
+
+func TestAutoDisconnectSetting(t *testing.T) {
+	a, controller := testApp()
+	a.settingsPath = filepath.Join(t.TempDir(), ".shockdock", "config.json")
+	view := ui.NewTester(a.view, 800, 600)
+	if err := view.Click("自动断开时间"); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.Click("5 分钟"); err != nil {
+		t.Fatal(err)
+	}
+	if controller.idleMinutes != 5 || len(controller.disconnected) != 0 {
+		t.Fatalf("changing the timer triggered the wrong action: %+v", controller)
+	}
+	if saved, err := loadSettings(a.settingsPath); err != nil || saved.AutoDisconnectMinutes != 5 {
+		t.Fatalf("saved settings: %+v, %v", saved, err)
+	}
+	a.setIdleDisconnectMinutes(30)
+	if saved, err := loadSettings(a.settingsPath); err != nil || saved.AutoDisconnectMinutes != 30 {
+		t.Fatalf("updated settings: %+v, %v", saved, err)
+	}
+	a.settingsPath = ""
+	a.setIdleDisconnectMinutes(10)
+	if a.settings.AutoDisconnectMinutes != 30 || controller.idleMinutes != 30 || a.settingsError == "" {
+		t.Fatal("failed save changed the active setting")
+	}
 }
 
 func TestControlEvents(t *testing.T) {

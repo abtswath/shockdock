@@ -3,7 +3,10 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -21,7 +24,10 @@ type App struct {
 	batteryItem *mygo.MenuItem
 	quitting    bool
 
-	controller DeviceController
+	controller    DeviceController
+	settings      settings
+	settingsPath  string
+	settingsError string
 
 	state              ControllerSnapshot
 	strength           float64
@@ -38,13 +44,24 @@ func New() *App {
 	ctx, cancel := context.WithCancel(context.Background())
 	controller := NewController(ctx)
 
-	return &App{
+	a := &App{
 		App:        mygo.App,
 		Context:    ctx,
 		cancel:     cancel,
 		controller: controller,
 		strength:   50,
+		settings:   settings{AutoDisconnectMinutes: defaultIdleDisconnectMinutes},
 	}
+	home, err := os.UserHomeDir()
+	if err == nil {
+		a.settingsPath = filepath.Join(home, ".shockdock", "config.json")
+		a.settings, err = loadSettings(a.settingsPath)
+	}
+	if err != nil {
+		a.settingsError = fmt.Sprintf("读取配置失败：%v", err)
+	}
+	controller.SetIdleDisconnectMinutes(a.settings.AutoDisconnectMinutes)
+	return a
 }
 
 func (a *App) createMainWindow() {
