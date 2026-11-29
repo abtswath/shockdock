@@ -49,14 +49,43 @@ func InstallLatest(ctx context.Context, owner uintptr, progress func(DownloadPro
 	if err := verifyInstaller(path); err != nil {
 		return fmt.Errorf("校验 ViGEmBus 安装包签名：%w", err)
 	}
+	installed, err := driverInstalled()
+	if err != nil || installed {
+		return err
+	}
+	products, err := relatedProducts()
+	if err != nil {
+		return fmt.Errorf("检查已有 ViGEmBus 安装记录：%w", err)
+	}
+	if len(products) != 0 {
+		return errors.New("ViGEmBus 已有安装记录，但驱动不可用")
+	}
+	marker, err := ownerPath()
+	if err != nil {
+		return err
+	}
+	installation, err := createInstallOwner(marker)
+	if err != nil {
+		return fmt.Errorf("保存 ViGEmBus 安装记录：%w", err)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := runElevated(owner, path, "/norestart"); err != nil {
-		if errors.Is(err, windows.ERROR_SUCCESS_REBOOT_REQUIRED) || errors.Is(err, windows.ERROR_SUCCESS_REBOOT_INITIATED) {
+	// MSI writes ARPCOMMENTS to the machine's uninstall registration. Matching
+	// both markers prevents a later external installation from being removed.
+	args := "/norestart ARPCOMMENTS=" + ownerCommentPrefix + installation.Token
+	if err := runElevated(owner, path, args); err != nil {
+		if restartRequired(err) {
 			return errors.New("ViGEmBus 已安装，重启 Windows 后再开启 Xbox 360 模拟")
 		}
 		return fmt.Errorf("安装 ViGEmBus：%w", err)
+	}
+	product, err := ownedProduct(installation)
+	if err != nil {
+		return fmt.Errorf("检查 ViGEmBus 安装记录：%w", err)
+	}
+	if product == "" {
+		return errors.New("Windows 未登记 ShockDock 安装的 ViGEmBus 驱动")
 	}
 	return nil
 }

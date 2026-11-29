@@ -5,7 +5,8 @@
     "version": "0.1.1",
     "icon": "../../resources/icon.png",
     "windows": {
-        "displayName": "ShockDock"
+        "displayName": "ShockDock",
+        "installerInclude": "installer.nsh"
     },
     "out": "../../dist"
 }
