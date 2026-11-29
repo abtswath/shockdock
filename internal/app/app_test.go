@@ -103,8 +103,12 @@ func TestAutoDisconnectSetting(t *testing.T) {
 	}
 	a.settingsPath = ""
 	a.setIdleDisconnectMinutes(10)
-	if a.settings.AutoDisconnectMinutes != 30 || controller.idleMinutes != 30 || a.settingsError == "" {
+	if a.settings.AutoDisconnectMinutes != 30 || controller.idleMinutes != 30 {
 		t.Fatal("failed save changed the active setting")
+	}
+	view.Frame()
+	if !view.HasText("保存配置失败：无法找到用户目录") {
+		t.Fatal("saving failure did not show a toast")
 	}
 }
 
@@ -228,11 +232,12 @@ func TestRejectedSelectionPreservesCurrentDevice(t *testing.T) {
 	model, controller := testApp()
 	controller.err = errControllerBusy
 	model.selectDevice("b")
-	if model.state.Selected != "a" || !model.ready() || model.state.Error == "" {
+	if model.state.Selected != "a" || !model.ready() {
 		t.Fatal("rejected selection cleared the current device")
 	}
 	model.applySnapshot(ControllerSnapshot{Selected: "a", Connected: true})
-	if model.state.Error == "" {
+	view := ui.NewTester(model.view, 800, 600)
+	if !view.HasText(errControllerBusy.Error()) {
 		t.Fatal("input refresh immediately erased an action error")
 	}
 }

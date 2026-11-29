@@ -43,43 +43,34 @@ func (a *App) xboxSwitch(c *ui.Context) {
 	})
 }
 
-func (a *App) xboxStatus(c *ui.Context) {
-	t := c.Theme()
-	switch a.xboxStage {
-	case xboxChecking:
-		ui.Text(c, "正在连接 ViGEmBus…").FontSize(t.Rem(0.85))
-	case xboxDownloading:
-		value := -1.0
-		label := "正在下载 ViGEmBus…"
-		if a.xboxProgress.Total > 0 {
-			value = float64(a.xboxProgress.Received) / float64(a.xboxProgress.Total)
-			label = fmt.Sprintf("正在下载 ViGEmBus… %.0f%%", value*100)
-		}
-		ui.Text(c, label).FontSize(t.Rem(0.85))
-		ui.Progress(c, value).Label("ViGEmBus 下载进度").WidthPercent(100)
-	case xboxInstalling:
-		ui.Text(c, "ViGEmBus 下载完成，正在安装…").FontSize(t.Rem(0.85))
-	case xboxClosing:
-		ui.Text(c, "正在关闭 Xbox 360 模拟…").FontSize(t.Rem(0.85))
-	}
-	if a.xboxError != "" {
-		ui.Text(c, a.xboxError).WidthPercent(100).FontSize(t.Rem(0.85)).TextColor(t.Danger)
-	}
-}
-
-func (a *App) xboxInstallPrompt(c *ui.Context) {
-	if a.xboxStage != xboxConfirm {
+func (a *App) xboxInstallDialog(c *ui.Context) {
+	if a.xboxStage != xboxConfirm && a.xboxStage != xboxDownloading && a.xboxStage != xboxInstalling {
 		return
 	}
 	t := c.Theme()
 	open := true
 	ui.Modal(c, &open, func() {
-		ui.Text(c, "该功能需要安装 ViGEmBus 驱动，是否继续？")
-		ui.Row(c).Justify(ui.End).Gap(t.Space(2)).Children(func() {
-			ui.Button(c, "否").OnClick(a.declineXboxInstall)
-			ui.PrimaryButton(c, "是").Disabled(!a.ready()).OnClick(a.installXbox360Driver)
-		})
-	})
+		switch a.xboxStage {
+		case xboxConfirm:
+			ui.Text(c, "该功能需要安装 ViGEmBus 驱动，是否继续？")
+			ui.Row(c).Justify(ui.End).Gap(t.Space(2)).Children(func() {
+				ui.Button(c, "否").OnClick(a.declineXboxInstall)
+				ui.PrimaryButton(c, "是").Disabled(!a.ready()).OnClick(a.installXbox360Driver)
+			})
+		case xboxDownloading:
+			value := -1.0
+			label := "正在下载 ViGEmBus…"
+			if a.xboxProgress.Total > 0 {
+				value = float64(a.xboxProgress.Received) / float64(a.xboxProgress.Total)
+				label = fmt.Sprintf("正在下载 ViGEmBus… %.0f%%", value*100)
+			}
+			ui.Text(c, label)
+			ui.Progress(c, value).Label("ViGEmBus 下载进度").WidthPercent(100)
+		case xboxInstalling:
+			ui.Text(c, "正在安装 ViGEmBus…")
+			ui.Progress(c, -1).Label("ViGEmBus 安装进度").WidthPercent(100)
+		}
+	}).Width(t.Space(88)).Label("ViGEmBus 驱动")
 	if !open {
 		a.declineXboxInstall()
 	}
@@ -218,7 +209,7 @@ func (a *App) failXboxAttempt(err error) {
 		next.EmulateXbox360 = false
 		a.updateSettings(next)
 	}
-	a.invalidate()
+	a.showError(a.xboxError)
 }
 
 func (a *App) applyXboxSnapshot(snapshot ControllerSnapshot) {

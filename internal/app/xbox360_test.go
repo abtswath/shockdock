@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"shockdock/pkg/ds4"
 	"shockdock/pkg/vigembus"
@@ -75,7 +76,7 @@ func TestXboxSwitchRequiresConnectedController(t *testing.T) {
 		t.Fatalf("disconnected switch while emulating = %+v", control)
 	}
 	a.stopXbox360()
-	if !a.settings.EmulateXbox360 || a.xboxStage != xboxIdle || a.settingsError != "" {
+	if !a.settings.EmulateXbox360 || a.xboxStage != xboxIdle || len(a.pendingErrors) != 0 {
 		t.Fatal("disconnected controller attempted to disable emulation")
 	}
 
@@ -95,6 +96,44 @@ func TestXboxInstallPromptDecline(t *testing.T) {
 	}
 	if a.xboxStage != xboxIdle || a.xboxOn {
 		t.Fatal("declining installation did not leave the switch off")
+	}
+}
+
+func TestXboxProgressDialogAndErrorToast(t *testing.T) {
+	a, controller := testApp()
+	a.xboxStage = xboxChecking
+	view := ui.NewTester(a.view, 800, 600)
+	if view.HasText("正在连接 ViGEmBus…") {
+		t.Fatal("connection status has a visible row")
+	}
+	a.xboxStage = xboxDownloading
+	a.xboxProgress = vigembus.DownloadProgress{Received: 25, Total: 100}
+	view.Frame()
+	if !view.HasText("正在下载 ViGEmBus… 25%") {
+		t.Fatal("download progress is missing")
+	}
+	_ = view.Click("呼叫")
+	if len(controller.called) != 0 {
+		t.Fatal("download dialog did not block the dashboard")
+	}
+	a.xboxStage = xboxInstalling
+	view.Frame()
+	if !view.HasText("正在安装 ViGEmBus…") {
+		t.Fatal("installation progress is missing")
+	}
+	a.failXboxAttempt(errors.New("安装失败"))
+	view.Frame()
+	if view.HasText("正在安装 ViGEmBus…") || !view.HasText("安装失败") {
+		t.Fatal("failure did not replace the dialog with a toast")
+	}
+	view.Advance(5 * time.Second)
+	if view.HasText("安装失败") {
+		t.Fatal("error toast did not expire")
+	}
+	a.xboxStage = xboxClosing
+	view.Frame()
+	if view.HasText("正在关闭 Xbox 360 模拟…") {
+		t.Fatal("closing status has a visible row")
 	}
 }
 

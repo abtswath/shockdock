@@ -30,7 +30,6 @@ func deviceName(info ds4.DeviceInfo) string {
 }
 
 func (a *App) header(c *ui.Context) {
-	state := a.state
 	t := c.Theme()
 	ui.Column(c).
 		WidthPercent(100).
@@ -52,13 +51,6 @@ func (a *App) header(c *ui.Context) {
 					})
 				})
 			})
-			a.xboxStatus(c)
-			if state.Error != "" {
-				ui.Text(c, state.Error).WidthPercent(100).MaxLines(1).FontSize(t.Rem(0.85)).TextColor(t.Danger)
-			}
-			if a.settingsError != "" {
-				ui.Text(c, a.settingsError).WidthPercent(100).FontSize(t.Rem(0.85)).TextColor(t.Danger)
-			}
 		})
 }
 

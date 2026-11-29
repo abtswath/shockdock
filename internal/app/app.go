@@ -26,21 +26,20 @@ type App struct {
 	batteryItem *mygo.MenuItem
 	quitting    bool
 
-	controller    DeviceController
-	settings      settings
-	settingsPath  string
-	settingsError string
-	xboxStage     xbox360Stage
-	xboxRevision  uint64
-	xboxOn        bool
-	xboxError     string
-	xboxProgress  vigembus.DownloadProgress
-	xboxWork      sync.WaitGroup
+	controller   DeviceController
+	settings     settings
+	settingsPath string
+	xboxStage    xbox360Stage
+	xboxRevision uint64
+	xboxOn       bool
+	xboxError    string
+	xboxProgress vigembus.DownloadProgress
+	xboxWork     sync.WaitGroup
 
 	state              ControllerSnapshot
 	strength           float64
 	selecting          string
-	actionError        string
+	pendingErrors      []string
 	touchTrails        [2][]touchSample
 	lowBatteryNotified map[string]bool
 
@@ -66,7 +65,7 @@ func New() *App {
 		a.settings, err = loadSettings(a.settingsPath)
 	}
 	if err != nil {
-		a.settingsError = fmt.Sprintf("读取配置失败：%v", err)
+		a.showError(fmt.Sprintf("读取配置失败：%v", err))
 	}
 	controller.SetIdleDisconnectMinutes(a.settings.AutoDisconnectMinutes)
 	return a
@@ -138,7 +137,11 @@ func (a *App) view(c *ui.Context) {
 		a.gamepad(c)
 		a.footer(c)
 	})
-	a.xboxInstallPrompt(c)
+	a.xboxInstallDialog(c)
+	for _, message := range a.pendingErrors {
+		c.AddToast(ui.Toast{ID: message, Title: message, Type: "error"})
+	}
+	a.pendingErrors = nil
 }
 
 func (a *App) initTheme(c *ui.Context) {
@@ -179,11 +182,16 @@ func (a *App) setStrength(value float64) {
 }
 
 func (a *App) request(err error) {
-	a.actionError = ""
 	if err != nil {
-		a.actionError = err.Error()
+		a.showError(err.Error())
 	}
-	a.state.Error = a.actionError
+}
+
+func (a *App) showError(message string) {
+	if len(a.pendingErrors) == 3 {
+		a.pendingErrors = a.pendingErrors[1:]
+	}
+	a.pendingErrors = append(a.pendingErrors, message)
 	a.invalidate()
 }
 
@@ -245,16 +253,13 @@ func (a *App) applySnapshot(snapshot ControllerSnapshot) {
 			}
 		}
 	}
-	if snapshot.Selected != a.state.Selected {
-		a.actionError = ""
+	if snapshot.Error != "" && (snapshot.Error != a.state.Error || snapshot.Selected != a.state.Selected) {
+		a.showError(snapshot.Error)
 	}
 	a.updateTouchTrails(snapshot, time.Now())
 	a.selecting = ""
 	a.state = snapshot
 	a.state.Devices = slices.Clone(snapshot.Devices)
-	if a.actionError != "" {
-		a.state.Error = a.actionError
-	}
 	if !a.ready() {
 		a.declineXboxInstall()
 	} else if a.xboxRevision == 0 && a.settings.EmulateXbox360 {

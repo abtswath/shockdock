@@ -67,12 +67,10 @@ func saveSettings(path string, value settings) error {
 
 func (a *App) updateSettings(next settings) bool {
 	if err := saveSettings(a.settingsPath, next); err != nil {
-		a.settingsError = fmt.Sprintf("保存配置失败：%v", err)
-		a.invalidate()
+		a.showError(fmt.Sprintf("保存配置失败：%v", err))
 		return false
 	}
 	a.settings = next
-	a.settingsError = ""
 	a.invalidate()
 	return true
 }
