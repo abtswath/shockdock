@@ -31,5 +31,8 @@ go test ./...
 
 ## 构建
 
+目标平台仅支持 Windows（`GOOS=windows`）。指定其他目标平台会在编译阶段报错。
+
 ```powershell
 go tool mygo build ./cmd/shockdock
+```

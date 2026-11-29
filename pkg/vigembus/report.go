@@ -1,3 +1,5 @@
+//go:build windows
+
 // Package vigembus communicates with the Windows ViGEmBus driver.
 package vigembus
 
@@ -9,8 +11,6 @@ var (
 	// ErrInputNotReady reports that the virtual Xbox device has no pending USB read.
 	// The input report was not delivered and may be retried.
 	ErrInputNotReady = errors.New("ViGEmBus 暂无待读取的 Xbox 360 请求")
-	// ErrUnsupported reports that the current platform cannot use ViGEmBus.
-	ErrUnsupported = errors.New("ViGEmBus 仅支持 Windows")
 )
 
 type Button uint16

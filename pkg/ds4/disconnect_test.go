@@ -1,3 +1,5 @@
+//go:build windows
+
 package ds4
 
 import "testing"
