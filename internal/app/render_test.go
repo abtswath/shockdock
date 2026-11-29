@@ -47,6 +47,15 @@ func TestBatteryPixelGaps(t *testing.T) {
 				t.Fatal("battery fill was not rendered")
 			}
 			cx, cy := (fill.Min.X+fill.Max.X)/2, (fill.Min.Y+fill.Max.Y)/2
+			bars := 0
+			for x := fill.Min.X; x < fill.Max.X; x++ {
+				if green(img.RGBAAt(x, cy)) && !green(img.RGBAAt(x-1, cy)) {
+					bars++
+				}
+			}
+			if bars != 3 {
+				t.Fatalf("rendered %d battery bars, want 3", bars)
+			}
 			gaps := [4]int{}
 			for x := fill.Min.X - 1; x >= 0 && !black(img.RGBAAt(x, cy)); x-- {
 				gaps[0]++
@@ -65,6 +74,33 @@ func TestBatteryPixelGaps(t *testing.T) {
 				t.Fatalf("left/right/top/bottom gaps: %v, want %d pixels each", gaps, want)
 			}
 		})
+	}
+}
+
+func TestBatterySegments(t *testing.T) {
+	for _, test := range []struct {
+		percent        int
+		charging, full bool
+		steady         int
+		blink          bool
+	}{
+		{0, false, false, 0, false},
+		{33, false, false, 1, false},
+		{34, false, false, 2, false},
+		{66, false, false, 2, false},
+		{67, false, false, 3, false},
+		{0, true, false, 0, true},
+		{45, true, false, 1, true},
+		{100, true, false, 2, true},
+		{100, true, true, 3, false},
+	} {
+		input := ds4.InputState{BatteryKnown: true, BatteryPercent: test.percent, Charging: test.charging, Full: test.full}
+		if steady, blink := batterySegments(true, input); steady != test.steady || blink != test.blink {
+			t.Errorf("%+v: got %d steady, blink %v", test, steady, blink)
+		}
+	}
+	if steady, blink := batterySegments(true, ds4.InputState{Charging: true}); steady != 0 || blink {
+		t.Fatal("unknown battery should have no lit segments")
 	}
 }
 

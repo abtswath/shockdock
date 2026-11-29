@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math"
+	"time"
 
 	"shockdock/pkg/ds4"
 
@@ -129,51 +130,63 @@ func (a *App) devices(c *ui.Context) {
 	}
 }
 
+func batterySegments(connected bool, input ds4.InputState) (steady int, charging bool) {
+	if !connected || !input.BatteryKnown {
+		return 0, false
+	}
+	if input.Full {
+		return 3, false
+	}
+
+	percent := min(max(input.BatteryPercent, 0), 100)
+	segments := (percent*3 + 99) / 100
+	if input.Charging {
+		return max(segments-1, 0), true
+	}
+	return segments, false
+}
+
 func (a *App) battery(c *ui.Context) {
 	t := c.Theme()
-	uiState := a.state
-	state := uiState.Input
-	known := uiState.Connected && state.BatteryKnown
-	ui.Row(c).Gap(t.Space(1.5)).AlignItems(ui.Center).Children(func() {
-		ui.Box(c).Size(t.Space(7.5), t.Space(4)).Draw(func(p *ui.Painter, r ui.Rect) {
-			color := t.Success
-			if state.BatteryPercent <= 20 {
-				color = t.Danger
-			}
-			pixelScale := p.Scale()
-			snap := func(value float32) float32 {
-				return float32(math.Round(float64(value*pixelScale))) / pixelScale
-			}
-			border := max(1/pixelScale, snap(t.Space(0.25)))
-			gap := snap(t.Space(0.5))
-			width, height := snap(t.Space(6.5)), snap(t.Space(3.5))
-			x, y := snap(r.X), snap(r.Y+(r.H-height)/2)
-			radius := snap(t.Space(0.5))
-			outline := ui.Hex("#000000")
-
-			p.Fill(ui.Rect{X: x, Y: y, W: width, H: height}, outline, radius)
-			p.Fill(ui.Rect{X: x + border, Y: y + border, W: width - 2*border, H: height - 2*border}, t.Surface, max(radius-border, 0))
-			tipWidth, tipHeight := snap(t.Space(0.5)), snap(t.Space(1.5))
-			p.Fill(ui.Rect{X: x + width + border, Y: snap(y + (height-tipHeight)/2), W: tipWidth, H: tipHeight}, outline, 0)
-			if known {
-				inset := border + gap
-				fillWidth := snap((width - 2*inset) * float32(state.BatteryPercent) / 100)
-				p.Fill(ui.Rect{X: x + inset, Y: y + inset, W: fillWidth, H: height - 2*inset}, color, 0)
-			}
-			if known && (state.PowerConnected || state.Charging || state.Full) {
-				cx, cy := x+width/2, y+height/2
-				unit := t.Space(0.25)
-				bolt := new(ui.Path).MoveTo(cx+2*unit, cy-4*unit).LineTo(cx-2*unit, cy+unit).
-					LineTo(cx, cy+unit).LineTo(cx-1.5*unit, cy+4*unit).
-					LineTo(cx+2.5*unit, cy-unit).LineTo(cx+0.5*unit, cy-unit).Close()
-				p.StrokePath(bolt, 2*border, t.Surface)
-				p.FillPath(bolt, outline)
-			}
-		})
-		text := "--"
-		if known {
-			text = fmt.Sprintf("%d%%", state.BatteryPercent)
+	state := a.state.Input
+	steady, charging := batterySegments(a.state.Connected, state)
+	ui.Box(c).Size(t.Space(7.5), t.Space(4)).Label("手柄电量").Draw(func(p *ui.Painter, r ui.Rect) {
+		color := t.Success
+		if state.BatteryPercent <= 20 {
+			color = t.Danger
 		}
-		ui.Text(c, text).FontSize(t.Rem(0.85))
+		pixelScale := p.Scale()
+		snap := func(value float32) float32 {
+			return float32(math.Round(float64(value*pixelScale))) / pixelScale
+		}
+		border := max(1/pixelScale, snap(t.Space(0.25)))
+		gap := snap(t.Space(0.5))
+		width, height := snap(t.Space(6.5)), snap(t.Space(3.5))
+		x, y := snap(r.X), snap(r.Y+(r.H-height)/2)
+		radius := snap(t.Space(0.5))
+		outline := t.Text
+
+		p.Fill(ui.Rect{X: x, Y: y, W: width, H: height}, outline, radius)
+		p.Fill(ui.Rect{X: x + border, Y: y + border, W: width - 2*border, H: height - 2*border}, t.Surface, max(radius-border, 0))
+		tipWidth, tipHeight := snap(t.Space(0.5)), snap(t.Space(1.5))
+		p.Fill(ui.Rect{X: x + width + border, Y: snap(y + (height-tipHeight)/2), W: tipWidth, H: tipHeight}, outline, 0)
+
+		lit := steady
+		if charging {
+			const halfPeriod = 500 * time.Millisecond
+			phase := time.Duration(p.Now().UnixNano())
+			if phase/halfPeriod%2 == 0 {
+				lit++
+			}
+			p.After(halfPeriod - phase%halfPeriod)
+		}
+
+		inset := border + gap
+		barWidth := (width - 2*inset - 2*gap) / 3
+		for i := range lit {
+			start := x + inset + float32(i)*(barWidth+gap)
+			left, right := snap(start), snap(start+barWidth)
+			p.Fill(ui.Rect{X: left, Y: y + inset, W: right - left, H: height - 2*inset}, color, 0)
+		}
 	})
 }
