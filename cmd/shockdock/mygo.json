@@ -2,7 +2,7 @@
     "name": "ShockDock",
     "slug": "shockdock",
     "identifier": "com.abtswath.shockdock",
-    "version": "0.1.1",
+    "version": "0.2.0",
     "icon": "../../resources/icon.png",
     "windows": {
         "displayName": "ShockDock",
