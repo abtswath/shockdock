@@ -1,7 +1,6 @@
 package app
 
 import (
-	"strings"
 	"testing"
 
 	"shockdock/pkg/ds4"
@@ -32,34 +31,34 @@ func TestBatteryStatus(t *testing.T) {
 func TestLowBatteryWarning(t *testing.T) {
 	a, _ := testApp()
 	a.state.Input.BatteryPercent = 21
-	if warning := a.lowBatteryWarning(); warning != "" {
-		t.Fatalf("warned above threshold: %q", warning)
+	if a.shouldWarnLowBattery() {
+		t.Fatal("warned above threshold")
 	}
 	a.state.Input.BatteryPercent = 20
-	if warning := a.lowBatteryWarning(); !strings.Contains(warning, "20%") || !strings.Contains(warning, "112233") {
-		t.Fatalf("missing low battery warning: %q", warning)
+	if !a.shouldWarnLowBattery() {
+		t.Fatal("missing low battery warning")
 	}
 	for _, percent := range []int{20, 15, 5} {
 		a.state.Input.BatteryPercent = percent
-		if warning := a.lowBatteryWarning(); warning != "" {
-			t.Fatalf("repeated low battery warning: %q", warning)
+		if a.shouldWarnLowBattery() {
+			t.Fatal("repeated low battery warning")
 		}
 	}
 	a.state.Connected = false
-	a.lowBatteryWarning()
+	a.shouldWarnLowBattery()
 	a.state.Connected = true
-	if warning := a.lowBatteryWarning(); warning != "" {
-		t.Fatalf("reconnecting repeated the warning: %q", warning)
+	if a.shouldWarnLowBattery() {
+		t.Fatal("reconnecting repeated the warning")
 	}
 	a.state.Selected = "b"
-	if warning := a.lowBatteryWarning(); !strings.Contains(warning, "445566") {
-		t.Fatalf("second device did not get its own warning: %q", warning)
+	if !a.shouldWarnLowBattery() {
+		t.Fatal("second device did not get its own warning")
 	}
 	a.state.Selected = "a"
 	a.state.Input.BatteryPercent = 50
-	a.lowBatteryWarning()
+	a.shouldWarnLowBattery()
 	a.state.Input.BatteryPercent = 15
-	if warning := a.lowBatteryWarning(); warning == "" {
+	if !a.shouldWarnLowBattery() {
 		t.Fatal("battery recovery did not rearm the warning")
 	}
 }
@@ -77,8 +76,8 @@ func TestLowBatteryWarningRequiresKnownDevice(t *testing.T) {
 			case "unselected":
 				a.state.Selected = ""
 			}
-			if warning := a.lowBatteryWarning(); warning != "" {
-				t.Fatalf("unexpected warning: %q", warning)
+			if a.shouldWarnLowBattery() {
+				t.Fatal("unexpected warning")
 			}
 		})
 	}
@@ -88,7 +87,7 @@ func TestLowBatteryWhileCharging(t *testing.T) {
 	a, _ := testApp()
 	a.state.Input.BatteryPercent = 20
 	a.state.Input.Charging = true
-	if warning := a.lowBatteryWarning(); warning == "" {
+	if !a.shouldWarnLowBattery() {
 		t.Fatal("missing warning at the threshold while charging")
 	}
 }

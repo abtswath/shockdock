@@ -57,11 +57,10 @@ func (a *App) updateTray() {
 		a.batteryItem.SetLabel(status)
 		a.tray.SetToolTip("ShockDock · " + status)
 	}
-	if body := a.lowBatteryWarning(); body != "" {
+	if a.shouldWarnLowBattery() {
 		notification := mygo.NewNotification(mygo.NotificationOptions{
-			ID:    "shockdock-low-battery-" + a.state.Selected,
-			Title: "手柄电量低",
-			Body:  body,
+			ID:   "shockdock-low-battery-" + a.state.Selected,
+			Body: "手柄电量低",
 		})
 		notification.OnClick(a.createMainWindow)
 		if err := notification.Show(); err != nil {
@@ -70,22 +69,22 @@ func (a *App) updateTray() {
 	}
 }
 
-func (a *App) lowBatteryWarning() string {
+func (a *App) shouldWarnLowBattery() bool {
 	input := a.state.Input
 	id := a.state.Selected
 	if !a.state.Connected || id == "" || !input.BatteryKnown {
-		return ""
+		return false
 	}
 	if input.BatteryPercent > 20 {
 		delete(a.lowBatteryNotified, id)
-		return ""
+		return false
 	}
 	if a.lowBatteryNotified[id] {
-		return ""
+		return false
 	}
 	if a.lowBatteryNotified == nil {
 		a.lowBatteryNotified = make(map[string]bool)
 	}
 	a.lowBatteryNotified[id] = true
-	return fmt.Sprintf("%s 电量剩余 %d%%。", deviceName(a.selectedDevice()), input.BatteryPercent)
+	return true
 }
