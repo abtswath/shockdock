@@ -54,8 +54,8 @@ type Xbox360 struct {
 	closeErr  error
 }
 
-// OpenXbox360 checks the bus protocol, creates a virtual controller and
-// verifies that it accepts input. The context limits opening only.
+// OpenXbox360 checks the bus protocol, creates a virtual controller and probes
+// its input IOCTL. The context limits opening only.
 func OpenXbox360(ctx context.Context) (*Xbox360, error) {
 	paths, err := windows.CM_Get_Device_Interface_List("", &busGUID, windows.CM_GET_DEVICE_INTERFACE_LIST_PRESENT)
 	if err != nil && !errors.Is(err, windows.ERROR_NO_SUCH_DEVICE_INTERFACE) {
@@ -141,7 +141,8 @@ func openTarget(ctx context.Context, handle windows.Handle) (*Xbox360, error) {
 		if err == nil || errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 			err = target.Submit(ctx, Report{})
 		}
-		if err != nil {
+		// XUSB signals readiness on an LED request. The first USB input read can arrive later.
+		if err != nil && !errors.Is(err, ErrInputNotReady) {
 			return nil, errors.Join(fmt.Errorf("启动虚拟 Xbox 360 手柄：%w", err), target.Close())
 		}
 		return target, nil
@@ -157,7 +158,8 @@ func request(value uint32) [8]byte {
 	return data
 }
 
-// Submit sends one complete XInput state.
+// Submit sends one complete XInput state. ErrInputNotReady means the driver
+// has no pending USB read and has not updated its cached report.
 func (x *Xbox360) Submit(ctx context.Context, report Report) error {
 	var data [20]byte
 	binary.LittleEndian.PutUint32(data[:4], uint32(len(data)))
@@ -169,6 +171,11 @@ func (x *Xbox360) Submit(ctx context.Context, report Report) error {
 	binary.LittleEndian.PutUint16(data[16:18], uint16(report.RightX))
 	binary.LittleEndian.PutUint16(data[18:20], uint16(report.RightY))
 	_, err := x.control(ctx, ioctlSubmit, data[:], nil)
+	if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
+		// The XUSB driver returns the status of WdfIoQueueRetrieveNextRequest
+		// before it copies the report into its cache.
+		return ErrInputNotReady
+	}
 	return err
 }
 

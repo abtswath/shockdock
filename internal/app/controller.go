@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"shockdock/pkg/ds4"
+	"shockdock/pkg/vigembus"
 )
 
 const idleDisconnectTimeout = defaultIdleDisconnectMinutes * time.Minute
@@ -19,6 +20,7 @@ type DeviceController interface {
 	Select(string) error
 	Disconnect(string) error
 	SetIdleDisconnectMinutes(int)
+	SetXbox360(uint64, xbox360Target) error
 	Call(string) error
 	Vibrate(string, byte, byte, time.Duration) error
 	Events() <-chan ControllerSnapshot
@@ -26,11 +28,14 @@ type DeviceController interface {
 }
 
 type ControllerSnapshot struct {
-	Devices   []ds4.DeviceInfo
-	Selected  string
-	Connected bool
-	Input     ds4.InputState
-	Error     string
+	Devices      []ds4.DeviceInfo
+	Selected     string
+	Connected    bool
+	Input        ds4.InputState
+	Error        string
+	XboxRevision uint64
+	XboxEnabled  bool
+	XboxError    string
 }
 
 var (
@@ -87,6 +92,7 @@ type DS4Controller struct {
 	done        chan struct{}
 	updates     chan ControllerSnapshot
 	commands    chan command
+	xboxChanges chan xbox360Change
 	closeErr    error
 	idleTimeout atomic.Int64
 }
@@ -98,11 +104,12 @@ func NewController(ctx context.Context) *DS4Controller {
 func newController(ctx context.Context, backend backend, interval time.Duration) *DS4Controller {
 	ctx, cancel := context.WithCancel(ctx)
 	m := &DS4Controller{
-		ctx:      ctx,
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		updates:  make(chan ControllerSnapshot, 1),
-		commands: make(chan command, 16),
+		ctx:         ctx,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		updates:     make(chan ControllerSnapshot, 1),
+		commands:    make(chan command, 16),
+		xboxChanges: make(chan xbox360Change),
 	}
 	go m.run(backend, interval)
 	return m
@@ -122,6 +129,16 @@ func (m *DS4Controller) Disconnect(id string) error {
 
 func (m *DS4Controller) SetIdleDisconnectMinutes(minutes int) {
 	m.idleTimeout.Store(int64(time.Duration(minutes) * time.Minute))
+}
+
+// SetXbox360 transfers ownership once the controller receives the request.
+func (m *DS4Controller) SetXbox360(revision uint64, target xbox360Target) error {
+	select {
+	case <-m.ctx.Done():
+		return errControllerClosed
+	case m.xboxChanges <- xbox360Change{revision: revision, target: target}:
+		return nil
+	}
 }
 
 func (m *DS4Controller) Call(id string) error {
@@ -157,21 +174,28 @@ func (m *DS4Controller) Close() error {
 }
 
 type controllerSession struct {
-	manager    *DS4Controller
-	backend    backend
-	snapshot   ControllerSnapshot
-	last       ControllerSnapshot
-	published  bool
-	gamepad    gamepad
-	info       ds4.DeviceInfo
-	cancelRead context.CancelFunc
-	readings   chan reading
-	generation uint64
-	lastInput  time.Time
-	lastActive time.Time
-	suspended  map[string]bool
-	vibrating  bool
-	stopTimer  *time.Timer
+	manager      *DS4Controller
+	backend      backend
+	snapshot     ControllerSnapshot
+	last         ControllerSnapshot
+	published    bool
+	gamepad      gamepad
+	info         ds4.DeviceInfo
+	cancelRead   context.CancelFunc
+	readings     chan reading
+	generation   uint64
+	lastInput    time.Time
+	lastActive   time.Time
+	suspended    map[string]bool
+	vibrating    bool
+	stopTimer    *time.Timer
+	xboxTarget   xbox360Target
+	xboxCancel   context.CancelFunc
+	xboxFeedback <-chan xbox360Feedback
+	xboxInput    vigembus.Report
+	xboxPending  vigembus.Report
+	xboxRetry    <-chan time.Time
+	xboxRumble   vigembus.Rumble
 }
 
 func (m *DS4Controller) run(backend backend, interval time.Duration) {
@@ -198,7 +222,7 @@ func (m *DS4Controller) run(backend backend, interval time.Duration) {
 	for {
 		select {
 		case <-m.ctx.Done():
-			m.closeErr = s.detach()
+			m.closeErr = errors.Join(s.detach(), s.closeXbox360())
 			return
 		case <-ticker.C:
 			if s.gamepad != nil && time.Since(s.lastInput) > 3*time.Second {
@@ -209,17 +233,17 @@ func (m *DS4Controller) run(backend backend, interval time.Duration) {
 			s.refresh()
 		case cmd := <-m.commands:
 			s.handle(cmd)
+		case change := <-m.xboxChanges:
+			s.changeXbox360(change)
+		case feedback := <-s.xboxFeedback:
+			s.receiveXboxFeedback(feedback)
+		case <-s.xboxRetry:
+			s.retryXbox360Input()
 		case input := <-s.readings:
 			s.receive(input)
 		case <-s.stopTimer.C:
-			if s.gamepad != nil && s.vibrating {
-				if err := s.writeRumble(0, 0); err != nil {
-					s.snapshot.Error = fmt.Sprintf("停止振动失败：%v", err)
-					s.stopTimer.Reset(time.Second)
-				} else {
-					s.vibrating = false
-				}
-			}
+			s.vibrating = false
+			s.applyGameRumble()
 			s.publish()
 		}
 	}
@@ -333,7 +357,7 @@ func (s *controllerSession) detach() error {
 	s.stopTimer.Stop()
 	var stopErr, closeErr error
 	if s.gamepad != nil {
-		if s.vibrating {
+		if s.vibrating || s.xboxRumble != (vigembus.Rumble{}) {
 			stopErr = s.writeRumble(0, 0)
 		}
 		s.cancelRead()
@@ -343,8 +367,12 @@ func (s *controllerSession) detach() error {
 
 	s.generation++
 	s.vibrating = false
+	s.xboxRumble = vigembus.Rumble{}
 	s.snapshot.Connected = false
 	s.snapshot.Input = ds4.InputState{}
+	if s.manager.ctx.Err() == nil {
+		s.submitXbox360(vigembus.Report{})
+	}
 	return errors.Join(stopErr, closeErr)
 }
 
@@ -365,6 +393,9 @@ func (s *controllerSession) receive(input reading) {
 	}
 	s.snapshot.Input = input.input
 	s.snapshot.Connected = true
+	if s.xboxTarget != nil {
+		s.submitXbox360(xbox360Report(input.input))
+	}
 	s.publish()
 }
 
@@ -466,7 +497,9 @@ func (s *controllerSession) writeRumble(left, right byte) error {
 
 func (s *controllerSession) publish() {
 	value := s.snapshot
-	if s.published && s.last.Selected == value.Selected && s.last.Connected == value.Connected && s.last.Input == value.Input && s.last.Error == value.Error && slices.Equal(s.last.Devices, value.Devices) {
+	if s.published && s.last.Selected == value.Selected && s.last.Connected == value.Connected &&
+		s.last.Input == value.Input && s.last.Error == value.Error && s.last.XboxRevision == value.XboxRevision &&
+		s.last.XboxEnabled == value.XboxEnabled && s.last.XboxError == value.XboxError && slices.Equal(s.last.Devices, value.Devices) {
 		return
 	}
 	value.Devices = slices.Clone(value.Devices)

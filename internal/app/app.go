@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"shockdock/pkg/ds4"
+	"shockdock/pkg/vigembus"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -28,6 +30,12 @@ type App struct {
 	settings      settings
 	settingsPath  string
 	settingsError string
+	xboxStage     xbox360Stage
+	xboxRevision  uint64
+	xboxOn        bool
+	xboxError     string
+	xboxProgress  vigembus.DownloadProgress
+	xboxWork      sync.WaitGroup
 
 	state              ControllerSnapshot
 	strength           float64
@@ -111,6 +119,7 @@ func (a *App) Run() error {
 	})
 	err := a.App.Run()
 	a.cancel()
+	a.xboxWork.Wait()
 	return errors.Join(startupErr, err, a.controller.Close())
 }
 
@@ -129,6 +138,7 @@ func (a *App) view(c *ui.Context) {
 		a.gamepad(c)
 		a.footer(c)
 	})
+	a.xboxInstallPrompt(c)
 }
 
 func (a *App) initTheme(c *ui.Context) {
@@ -227,6 +237,7 @@ func (a *App) vibrate(left, right bool) {
 }
 
 func (a *App) applySnapshot(snapshot ControllerSnapshot) {
+	a.applyXboxSnapshot(snapshot)
 	if a.selecting != "" && snapshot.Selected != a.selecting && snapshot.Error == "" {
 		for _, info := range snapshot.Devices {
 			if info.ID == a.selecting {
@@ -243,6 +254,11 @@ func (a *App) applySnapshot(snapshot ControllerSnapshot) {
 	a.state.Devices = slices.Clone(snapshot.Devices)
 	if a.actionError != "" {
 		a.state.Error = a.actionError
+	}
+	if !a.ready() {
+		a.declineXboxInstall()
+	} else if a.xboxRevision == 0 && a.settings.EmulateXbox360 {
+		a.startXbox360(true)
 	}
 	a.updateTray()
 	a.invalidate()

@@ -45,12 +45,14 @@ func (a *App) header(c *ui.Context) {
 				ui.Column(c).Gap(t.Space(2)).AlignItems(ui.End).Children(func() {
 					a.battery(c)
 					ui.Row(c).Gap(t.Space(2)).Children(func() {
+						a.xboxSwitch(c)
 						ui.Button(c, "呼叫").FontSize(t.Rem(0.85)).Height(t.Space(6.5)).Width(t.Space(20.5)).
 							Disabled(!a.ready()).OnClick(a.call)
 						a.disconnectButton(c)
 					})
 				})
 			})
+			a.xboxStatus(c)
 			if state.Error != "" {
 				ui.Text(c, state.Error).WidthPercent(100).MaxLines(1).FontSize(t.Rem(0.85)).TextColor(t.Danger)
 			}

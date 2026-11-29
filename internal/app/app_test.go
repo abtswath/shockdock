@@ -49,6 +49,10 @@ func (f *fakeController) SetIdleDisconnectMinutes(minutes int) {
 	f.idleMinutes = minutes
 }
 
+func (f *fakeController) SetXbox360(uint64, xbox360Target) error {
+	return nil
+}
+
 func (f *fakeController) Vibrate(id string, left, right byte, duration time.Duration) error {
 	f.vibrations = append(f.vibrations, vibrationRequest{id, left, right, duration})
 	return f.err
