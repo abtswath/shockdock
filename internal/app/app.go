@@ -25,6 +25,7 @@ type App struct {
 	tray        *mygo.Tray
 	batteryItem *mygo.MenuItem
 	quitting    bool
+	drawing     controllerDrawing
 
 	controller   DeviceController
 	settings     settings

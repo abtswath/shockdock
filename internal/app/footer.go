@@ -41,13 +41,33 @@ func (a *App) stick(c *ui.Context) {
 	state := a.state
 	Card(c, "摇杆状态", func() {
 		ui.Row(c).WidthPercent(100).Grow(1).AlignItems(ui.Stretch).Gap(t.Space(4)).Children(func() {
-			stickView(c, "左摇杆", state.Input.LeftStick, state.Connected)
-			stickView(c, "右摇杆", state.Input.RightStick, state.Connected)
+			stickView(c, &a.drawing.stickPlots[0], "左摇杆", state.Input.LeftStick, state.Connected)
+			stickView(c, &a.drawing.stickPlots[1], "右摇杆", state.Input.RightStick, state.Connected)
 		})
 	}).HeightPercent(100)
 }
 
-func stickView(c *ui.Context, label string, stick ds4.Stick, connected bool) {
+type stickPlot struct {
+	rect              ui.Rect
+	space             float32
+	circle, axes, dot *ui.Path
+}
+
+func (plot *stickPlot) prepare(rect ui.Rect, radius, cx, cy float32, t *ui.Theme) {
+	space := t.Space(1)
+	if plot.circle != nil && plot.rect == rect && plot.space == space {
+		return
+	}
+	plot.rect, plot.space = rect, space
+	plot.circle = new(ui.Path).Circle(cx, cy, radius)
+	plot.axes = new(ui.Path).
+		MoveTo(cx-radius, cy).LineTo(cx+radius, cy).
+		MoveTo(cx, cy-radius).LineTo(cx, cy+radius).
+		Dash(0, space, t.Space(1.25))
+	plot.dot = new(ui.Path).Circle(0, 0, t.Space(1.75))
+}
+
+func stickView(c *ui.Context, plot *stickPlot, label string, stick ds4.Stick, connected bool) {
 	t := c.Theme()
 	ui.Column(c).
 		Grow(1).
@@ -59,14 +79,9 @@ func stickView(c *ui.Context, label string, stick ds4.Stick, connected bool) {
 			ui.Box(c).WidthPercent(100).Grow(1).MinHeight(t.Space(22.5)).Label(label + "坐标盘").Draw(func(p *ui.Painter, r ui.Rect) {
 				radius := min(r.W, r.H)/2 - t.Space(0.75)
 				cx, cy := r.X+r.W/2, r.Y+r.H/2
-				circle := new(ui.Path).Circle(cx, cy, radius)
-				p.StrokePath(circle, t.Space(0.5), t.Border)
-
-				axes := new(ui.Path).
-					MoveTo(cx-radius, cy).LineTo(cx+radius, cy).
-					MoveTo(cx, cy-radius).LineTo(cx, cy+radius).
-					Dash(0, t.Space(1), t.Space(1.25))
-				p.StrokePath(axes, t.Space(0.3), t.Border.Alpha(0.6))
+				plot.prepare(r, radius, cx, cy, t)
+				p.StrokePath(plot.circle, t.Space(0.5), t.Border)
+				p.StrokePath(plot.axes, t.Space(0.3), t.Border.Alpha(0.6))
 
 				x, y := stick.X, stick.Y
 				length := math.Hypot(x, y)
@@ -78,7 +93,9 @@ func stickView(c *ui.Context, label string, stick ds4.Stick, connected bool) {
 				if !connected {
 					color = t.TextMuted
 				}
-				p.FillPath(new(ui.Path).Circle(cx+float32(x)*(radius-t.Space(2)), cy+float32(y)*(radius-t.Space(2)), t.Space(1.75)), color)
+				p.Transform(ui.Translation(cx+float32(x)*(radius-t.Space(2)), cy+float32(y)*(radius-t.Space(2))), 0, 0, func() {
+					p.FillPath(plot.dot, color)
+				})
 			})
 			ui.Text(c, label).FontSize(t.Rem(0.85))
 			coordinates := "--, --"

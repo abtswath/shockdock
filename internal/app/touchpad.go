@@ -15,6 +15,29 @@ type touchSample struct {
 	at time.Time
 }
 
+type touchDrawing struct {
+	rect           ui.Rect
+	space          float32
+	texture, point *ui.Path
+}
+
+func (d *touchDrawing) prepare(rect ui.Rect, t *ui.Theme) {
+	space := t.Space(1)
+	if d.texture != nil && d.space == space && d.rect == rect {
+		return
+	}
+
+	d.rect, d.space = rect, space
+	d.point = new(ui.Path).Circle(0, 0, t.Space(2.25))
+	d.texture = new(ui.Path)
+	margin, step, radius := t.Space(1.5), t.Space(0.75), t.Space(0.125)
+	for y := rect.Y + margin; y < rect.Y+rect.H-margin; y += step {
+		for x := rect.X + margin; x < rect.X+rect.W-margin; x += step {
+			d.texture.Circle(x, y, radius)
+		}
+	}
+}
+
 func (a *App) updateTouchTrails(snapshot ControllerSnapshot, now time.Time) {
 	if snapshot.Selected != a.state.Selected || !snapshot.Connected {
 		a.touchTrails = [2][]touchSample{}
@@ -56,6 +79,8 @@ func (a *App) pruneTouchTrails(now time.Time) bool {
 }
 
 func (a *App) drawTouchpad(p *ui.Painter, t *ui.Theme, rect ui.Rect, state ds4.InputState, now time.Time) {
+	d := &a.drawing.touch
+	d.prepare(rect, t)
 	radius := t.Radius / 2
 	buttonRect(p, t, rect, state.Pressed(ds4.Touchpad), radius)
 	colors := [2]ui.Color{t.Accent, t.Warning}
@@ -65,13 +90,7 @@ func (a *App) drawTouchpad(p *ui.Painter, t *ui.Theme, rect ui.Rect, state ds4.I
 		return x, y
 	}
 	p.Clip(rect, radius, func() {
-		texture := new(ui.Path)
-		for y := rect.Y + t.Space(1.5); y < rect.Y+rect.H-t.Space(1.5); y += t.Space(0.75) {
-			for x := rect.X + t.Space(1.5); x < rect.X+rect.W-t.Space(1.5); x += t.Space(0.75) {
-				texture.Circle(x, y, t.Space(0.125))
-			}
-		}
-		p.FillPath(texture, t.TextMuted.Alpha(0.3))
+		p.FillPath(d.texture, t.TextMuted.Alpha(0.3))
 
 		for i, trail := range a.touchTrails {
 			for j := 1; j < len(trail); j++ {
@@ -81,8 +100,8 @@ func (a *App) drawTouchpad(p *ui.Painter, t *ui.Theme, rect ui.Rect, state ds4.I
 				}
 				x1, y1 := position(trail[j-1].TouchPoint)
 				x2, y2 := position(trail[j].TouchPoint)
-				path := new(ui.Path).MoveTo(x1, y1).LineTo(x2, y2)
-				p.StrokePath(path, t.Space(0.625), colors[i].Alpha(alpha*0.45))
+				points := [2][2]float32{{x1, y1}, {x2, y2}}
+				p.StrokePolyline(points[:], t.Space(0.625), colors[i].Alpha(alpha*0.45))
 			}
 		}
 		for i, point := range state.Touches {
@@ -90,9 +109,10 @@ func (a *App) drawTouchpad(p *ui.Painter, t *ui.Theme, rect ui.Rect, state ds4.I
 				continue
 			}
 			x, y := position(point)
-			circle := new(ui.Path).Circle(x, y, t.Space(2.25))
-			p.FillPath(circle, colors[i].Alpha(0.3))
-			p.StrokePath(circle, t.Space(0.375), colors[i].Alpha(0.7))
+			p.Transform(ui.Translation(x, y), 0, 0, func() {
+				p.FillPath(d.point, colors[i].Alpha(0.3))
+				p.StrokePath(d.point, t.Space(0.375), colors[i].Alpha(0.7))
+			})
 		}
 	})
 }
