@@ -53,18 +53,20 @@ func TestXboxSwitchFollowsControllerResult(t *testing.T) {
 func TestXboxSwitchRequiresConnectedController(t *testing.T) {
 	a, _ := testApp()
 	connected := a.state
+	connectedStatus := a.status
 	a.applySnapshot(ControllerSnapshot{})
+	a.applyStatus(controllerStatus{})
 	view := ui.NewTester(a.view, 800, 600)
 	const label = "模拟 Xbox 360 手柄"
 	if control, ok := view.AccessByRole(ui.RoleSwitch, label); !ok || !control.Disabled || control.Checked {
 		t.Fatalf("disconnected switch = %+v", control)
 	}
-	a.startXbox360(false)
+	a.setXbox360(true)
 	if a.xboxRevision != 0 || a.xboxStage != xboxIdle {
 		t.Fatal("disconnected controller started emulation")
 	}
 	a.settings.EmulateXbox360 = true
-	a.applySnapshot(ControllerSnapshot{})
+	a.applyStatus(controllerStatus{})
 	if a.xboxRevision != 0 || a.xboxStage != xboxIdle {
 		t.Fatal("restored emulation before a controller was connected")
 	}
@@ -75,12 +77,13 @@ func TestXboxSwitchRequiresConnectedController(t *testing.T) {
 	if control, ok := view.AccessByRole(ui.RoleSwitch, label); !ok || !control.Disabled || !control.Checked {
 		t.Fatalf("disconnected switch while emulating = %+v", control)
 	}
-	a.stopXbox360()
+	a.setXbox360(false)
 	if !a.settings.EmulateXbox360 || a.xboxStage != xboxIdle || len(a.pendingErrors) != 0 {
 		t.Fatal("disconnected controller attempted to disable emulation")
 	}
 
 	a.applySnapshot(connected)
+	a.applyStatus(connectedStatus)
 	view.Frame()
 	if control, ok := view.AccessByRole(ui.RoleSwitch, label); !ok || control.Disabled || !control.Checked {
 		t.Fatalf("reconnected switch = %+v", control)

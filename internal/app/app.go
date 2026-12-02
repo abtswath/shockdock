@@ -23,6 +23,7 @@ type App struct {
 	window      *mygo.Window
 	tray        *mygo.Tray
 	batteryItem *mygo.MenuItem
+	xboxItem    *mygo.MenuItem
 	quitting    bool
 	stopWindow  func()
 	placement   windowPlacement
@@ -152,6 +153,7 @@ func (a *App) releaseWindow() {
 	a.selecting = ""
 	a.touchTrails = [2][]touchSample{}
 	a.drawing = controllerDrawing{}
+	a.declineXboxInstall()
 }
 
 func (a *App) Run() error {
@@ -208,6 +210,7 @@ func (a *App) listenStatus() {
 }
 
 func (a *App) applyStatus(status controllerStatus) {
+	couldToggleXbox := a.canToggleXbox360()
 	a.status = status
 	a.applyXboxStatus(status)
 	if !status.Connected {
@@ -216,6 +219,9 @@ func (a *App) applyStatus(status controllerStatus) {
 		a.startXbox360(true)
 	}
 	a.updateTray()
+	if a.canToggleXbox360() != couldToggleXbox {
+		a.invalidate()
+	}
 }
 
 func (a *App) view(c *ui.Context) {

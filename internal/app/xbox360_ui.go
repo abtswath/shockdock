@@ -14,6 +14,8 @@ import (
 
 type xbox360Stage uint8
 
+const xbox360Label = "模拟 Xbox 360 手柄"
+
 const (
 	xboxIdle xbox360Stage = iota
 	xboxChecking
@@ -23,23 +25,37 @@ const (
 )
 
 func (a *App) canToggleXbox360() bool {
-	return a.ready() && a.xboxStage == xboxIdle
+	return a.controller != nil && a.status.Connected && a.status.Selected != "" &&
+		a.xboxStage == xboxIdle && !a.quitting
 }
 
 func (a *App) xboxSwitch(c *ui.Context) {
-	const label = "模拟 Xbox 360 手柄"
 	t := c.Theme()
 	on := a.xboxOn
 	ui.Row(c).AlignItems(ui.Center).Gap(t.Space(1.5)).Shrink(0).Children(func() {
-		ui.Switch(c, &on).Label(label).Disabled(!a.canToggleXbox360()).OnChange(func() {
-			if on {
-				a.startXbox360(false)
-			} else {
-				a.stopXbox360()
+		ui.Switch(c, &on).Label(xbox360Label).Disabled(!a.ready() || !a.canToggleXbox360()).OnChange(func() {
+			if a.ready() {
+				a.setXbox360(on)
 			}
 		})
-		ui.Text(c, label).FontSize(t.Rem(0.85)).SingleLine()
+		ui.Text(c, xbox360Label).FontSize(t.Rem(0.85)).SingleLine()
 	})
+}
+
+func (a *App) setXbox360(on bool) {
+	if !a.canToggleXbox360() || on == a.xboxOn {
+		return
+	}
+	if on {
+		a.startXbox360(false)
+	} else {
+		a.stopXbox360()
+	}
+}
+
+func (a *App) updateXboxControls() {
+	a.updateTrayXboxSwitch()
+	a.invalidate()
 }
 
 func (a *App) xboxInstallDialog(c *ui.Context) {
@@ -84,37 +100,41 @@ func (a *App) xboxInstallDialog(c *ui.Context) {
 func (a *App) declineXboxInstall() {
 	if a.xboxStage == xboxConfirm {
 		a.xboxStage = xboxIdle
-		a.invalidate()
+		a.updateXboxControls()
 	}
 }
 
 func (a *App) startXbox360(restore bool) {
-	if a.xboxStage != xboxIdle || (restore && !a.status.Connected) || (!restore && !a.ready()) {
+	if !a.canToggleXbox360() {
 		return
 	}
 	a.xboxRevision++
 	revision := a.xboxRevision
 	a.xboxStage = xboxChecking
 	a.xboxError = ""
-	a.invalidate()
+	a.updateXboxControls()
 	a.runXboxOperation(func() {
 		err := a.connectXbox360(revision)
 		if err == nil || a.Context.Err() != nil {
 			return
 		}
 		mygo.RunOnMain(func() {
-			if a.Context.Err() != nil || revision != a.xboxRevision {
+			if a.Context.Err() != nil || a.quitting || revision != a.xboxRevision {
 				return
 			}
 			if !restore && errors.Is(err, vigembus.ErrDriverMissing) {
 				a.xboxStage = xboxIdle
-				if a.ready() {
+				if a.status.Connected {
 					a.xboxStage = xboxConfirm
+					a.createMainWindow()
 				}
-				a.invalidate()
+				a.updateXboxControls()
 				return
 			}
 			a.failXboxAttempt(err)
+			if !restore {
+				a.createMainWindow()
+			}
 		})
 	})
 }
@@ -141,7 +161,7 @@ func (a *App) installXbox360Driver() {
 	a.xboxProgressMu.Lock()
 	a.xboxProgress = vigembus.DownloadProgress{}
 	a.xboxProgressMu.Unlock()
-	a.invalidate()
+	a.updateXboxControls()
 	a.runXboxOperation(func() {
 		err := vigembus.InstallLatest(a.Context, 0, func(progress vigembus.DownloadProgress) {
 			a.xboxProgressMu.Lock()
@@ -170,14 +190,13 @@ func (a *App) runXboxOperation(operation func()) {
 }
 
 func (a *App) stopXbox360() {
-	if !a.canToggleXbox360() {
-		return
-	}
 	next := a.settings
 	next.EmulateXbox360 = false
 	if a.updateSettings(next) {
 		a.xboxError = ""
 		a.requestXboxClose()
+	} else {
+		a.createMainWindow()
 	}
 }
 
@@ -193,7 +212,7 @@ func (a *App) requestXboxClose() {
 			})
 		}
 	})
-	a.invalidate()
+	a.updateXboxControls()
 }
 
 func (a *App) failXboxAttempt(err error) {
@@ -206,6 +225,7 @@ func (a *App) failXboxAttempt(err error) {
 		a.updateSettings(next)
 	}
 	a.showError(a.xboxError)
+	a.updateTrayXboxSwitch()
 }
 
 func (a *App) applyXboxStatus(status controllerStatus) {
@@ -221,7 +241,7 @@ func (a *App) applyXboxStatus(status controllerStatus) {
 	if a.xboxStage == xboxClosing && !status.XboxEnabled {
 		a.xboxStage = xboxIdle
 		a.xboxOn = false
-		a.invalidate()
+		a.updateXboxControls()
 		return
 	}
 	if status.XboxEnabled && (a.xboxStage == xboxChecking || a.xboxStage == xboxDownloading) {
@@ -233,6 +253,6 @@ func (a *App) applyXboxStatus(status controllerStatus) {
 		}
 		a.xboxOn = true
 		a.xboxStage = xboxIdle
-		a.invalidate()
+		a.updateXboxControls()
 	}
 }

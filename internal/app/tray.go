@@ -11,8 +11,20 @@ import (
 
 func (a *App) createTray() error {
 	a.batteryItem = &mygo.MenuItem{Label: a.batteryStatus(), Disabled: true}
+	a.xboxItem = &mygo.MenuItem{
+		Label:    xbox360Label,
+		Type:     mygo.MenuItemCheckbox,
+		Disabled: !a.canToggleXbox360(),
+		Checked:  a.xboxOn,
+		Click: func(item *mygo.MenuItem, _ *mygo.Window) {
+			a.setXbox360(item.IsChecked())
+			a.updateTrayXboxSwitch()
+		},
+	}
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		a.batteryItem,
+		mygo.Separator(),
+		a.xboxItem,
 		mygo.Separator(),
 		{Label: "退出", Role: mygo.RoleQuit},
 	})
@@ -51,6 +63,7 @@ func (a *App) updateTray() {
 	if a.tray == nil {
 		return
 	}
+	a.updateTrayXboxSwitch()
 	status := a.batteryStatus()
 	if a.batteryItem.Label != status {
 		a.batteryItem.SetLabel(status)
@@ -65,6 +78,18 @@ func (a *App) updateTray() {
 		if err := notification.Show(); err != nil {
 			log.Printf("发送低电量通知失败：%v", err)
 		}
+	}
+}
+
+func (a *App) updateTrayXboxSwitch() {
+	if a.xboxItem == nil {
+		return
+	}
+	if a.xboxItem.IsChecked() != a.xboxOn {
+		a.xboxItem.SetChecked(a.xboxOn)
+	}
+	if enabled := a.canToggleXbox360(); a.xboxItem.IsEnabled() != enabled {
+		a.xboxItem.SetEnabled(enabled)
 	}
 }
 

@@ -1,9 +1,12 @@
 package app
 
 import (
+	"path/filepath"
 	"testing"
 
 	"shockdock/pkg/ds4"
+
+	"github.com/egoist/mygo"
 )
 
 func TestBatteryStatus(t *testing.T) {
@@ -92,5 +95,39 @@ func TestLowBatteryWhileCharging(t *testing.T) {
 	a.status.Charging = true
 	if !a.shouldWarnLowBattery() {
 		t.Fatal("missing warning at the threshold while charging")
+	}
+}
+
+func TestTrayXboxSwitchTracksControllerResult(t *testing.T) {
+	a, _ := testApp()
+	a.releaseWindow()
+	a.settingsPath = filepath.Join(t.TempDir(), "config.json")
+	a.xboxItem = &mygo.MenuItem{Type: mygo.MenuItemCheckbox}
+	a.xboxRevision = 1
+	a.xboxStage = xboxChecking
+	a.xboxItem.SetChecked(true)
+	a.updateTrayXboxSwitch()
+	if a.xboxItem.IsEnabled() || a.xboxItem.IsChecked() {
+		t.Fatal("pending enable appeared as an active toggle")
+	}
+
+	a.applyStatus(controllerStatus{Selected: "a", Connected: true, XboxRevision: 1, XboxEnabled: true})
+	if !a.xboxItem.IsEnabled() || !a.xboxItem.IsChecked() {
+		t.Fatal("confirmed emulation did not tick the tray item")
+	}
+
+	a.setXbox360(false)
+	a.xboxWork.Wait()
+	if a.xboxStage != xboxClosing || a.xboxItem.IsEnabled() || !a.xboxItem.IsChecked() {
+		t.Fatal("tray could not disable emulation with no window")
+	}
+	a.applyStatus(controllerStatus{Selected: "a", Connected: true, XboxRevision: 1})
+	if !a.xboxItem.IsEnabled() || a.xboxItem.IsChecked() {
+		t.Fatal("confirmed disable did not untick the tray item")
+	}
+	a.applyStatus(controllerStatus{Selected: "a", XboxRevision: 1})
+	a.updateTrayXboxSwitch()
+	if a.xboxItem.IsEnabled() {
+		t.Fatal("tray let a disconnected controller toggle emulation")
 	}
 }
