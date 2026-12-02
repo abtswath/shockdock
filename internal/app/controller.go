@@ -57,7 +57,7 @@ var (
 type nativeControllerBackend struct{}
 
 func (nativeControllerBackend) Enumerate() ([]ds4.DeviceInfo, error) {
-	return ds4.Enumerate()
+	return ds4.Discover()
 }
 
 func (nativeControllerBackend) Open(ctx context.Context, info ds4.DeviceInfo) (gamepad, error) {
@@ -66,6 +66,10 @@ func (nativeControllerBackend) Open(ctx context.Context, info ds4.DeviceInfo) (g
 
 func (nativeControllerBackend) Disconnect(info ds4.DeviceInfo) error {
 	return ds4.Disconnect(info)
+}
+
+func (nativeControllerBackend) WatchDeviceChanges() (<-chan struct{}, func() error, error) {
+	return ds4.WatchDeviceChanges()
 }
 
 type backend interface {
@@ -216,6 +220,7 @@ type controllerSession struct {
 	lastUI       ControllerSnapshot
 	uiTimer      *time.Timer
 	uiTick       <-chan time.Time
+	refreshAgain bool
 	gamepad      gamepad
 	info         ds4.DeviceInfo
 	inputs       <-chan ds4.InputState
@@ -253,22 +258,50 @@ func (m *DS4Controller) run(backend backend, interval time.Duration) {
 		return
 	}
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	var deviceChanges <-chan struct{}
+	if watcher, ok := backend.(interface {
+		WatchDeviceChanges() (<-chan struct{}, func() error, error)
+	}); ok {
+		changes, stop, err := watcher.WatchDeviceChanges()
+		if err == nil {
+			deviceChanges = changes
+			defer func() {
+				m.closeErr = errors.Join(m.closeErr, stop())
+			}()
+		}
+	}
+	checkTimer := time.NewTimer(interval)
+	checkTimer.Stop()
+	defer checkTimer.Stop()
+	var check <-chan time.Time
 
 	s.refresh()
 	for {
+		// Check connected devices for input timeout and idle disconnect.
+		// Discovery itself needs a timer only when a notification or probe failed.
+		if check == nil && (deviceChanges == nil || s.gamepad != nil || s.refreshAgain || len(s.suspended) != 0) {
+			checkTimer.Reset(interval)
+			check = checkTimer.C
+		}
 		select {
 		case <-m.ctx.Done():
 			m.closeErr = errors.Join(s.detach(), s.closeXbox360())
 			return
-		case <-ticker.C:
-			if s.gamepad != nil && time.Since(s.lastInput) > 3*time.Second {
+		case <-deviceChanges:
+			s.refresh()
+		case <-check:
+			check = nil
+			now := time.Now()
+			if s.gamepad != nil && now.Sub(s.lastInput) > 3*time.Second {
 				s.detach()
 				s.inputErr = "手柄输入超时，正在重连"
+				s.refreshAgain = true
 			}
-			s.checkIdle(time.Now())
-			s.refresh()
+			s.checkIdle(now)
+			if deviceChanges == nil || s.refreshAgain || len(s.suspended) != 0 {
+				s.refresh()
+			}
+			s.publish()
 		case <-m.uiChanges:
 			s.updateSubscription()
 		case <-s.uiTick:
@@ -300,8 +333,9 @@ func (m *DS4Controller) run(backend backend, interval time.Duration) {
 
 func (s *controllerSession) refresh() {
 	devices, err := s.backend.Enumerate()
-	if err != nil {
+	if err != nil && len(devices) == 0 {
 		s.inputErr = fmt.Sprintf("发现手柄失败：%v", err)
+		s.refreshAgain = true
 		s.publish()
 		return
 	}
@@ -315,6 +349,9 @@ func (s *controllerSession) refresh() {
 	}
 	devices = slices.DeleteFunc(devices, func(info ds4.DeviceInfo) bool {
 		return s.suspended[info.Path]
+	})
+	s.refreshAgain = err != nil || slices.ContainsFunc(devices, func(info ds4.DeviceInfo) bool {
+		return info.Serial == ""
 	})
 	devices = preferredDevices(devices)
 	if !slices.Equal(s.devices, devices) {
@@ -366,6 +403,7 @@ func preferredDevices(devices []ds4.DeviceInfo) []ds4.DeviceInfo {
 func (s *controllerSession) attach(info ds4.DeviceInfo) {
 	connection, err := s.backend.Open(s.manager.ctx, info)
 	if err != nil {
+		s.refreshAgain = true
 		s.inputErr = fmt.Sprintf("连接手柄失败：%v", err)
 		return
 	}
@@ -407,6 +445,7 @@ func (s *controllerSession) readFailed() {
 	}
 	s.detach()
 	s.inputErr = fmt.Sprintf("手柄已断开：%v", err)
+	s.refreshAgain = true
 	s.publish()
 }
 

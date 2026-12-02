@@ -24,6 +24,16 @@ var enumeration = struct {
 }{backend: newBackend()}
 
 func Enumerate() ([]DeviceInfo, error) {
+	devices, err := Discover()
+	if len(devices) != 0 {
+		return devices, nil
+	}
+	return devices, err
+}
+
+// Discover returns available devices together with any error probing other
+// devices, so callers can retry an incomplete discovery.
+func Discover() ([]DeviceInfo, error) {
 	enumeration.Lock()
 	defer enumeration.Unlock()
 	return enumeration.backend.Enumerate()

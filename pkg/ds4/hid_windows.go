@@ -94,10 +94,7 @@ func (b *windowsBackend) Enumerate() ([]DeviceInfo, error) {
 		devices = append(devices, info)
 	}
 	b.cache = next
-	if len(devices) == 0 && probeErr != nil {
-		return nil, probeErr
-	}
-	return devices, nil
+	return devices, probeErr
 }
 
 func isDS4Path(path string) bool {

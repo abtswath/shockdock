@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -354,5 +355,51 @@ func TestWindowSubscriptionResumesWithCurrentInput(t *testing.T) {
 	defer stop()
 	if got := waitFor(t, reopened); !got.Connected || got.Input != want {
 		t.Fatalf("reopening used stale input: %+v", got)
+	}
+}
+
+type notifyingBackend struct {
+	fakeBackend
+	changes chan struct{}
+	seen    atomic.Int32
+	stopped bool
+}
+
+func (b *notifyingBackend) Enumerate() ([]ds4.DeviceInfo, error) {
+	b.seen.Add(1)
+	return b.fakeBackend.Enumerate()
+}
+
+func (b *notifyingBackend) WatchDeviceChanges() (<-chan struct{}, func() error, error) {
+	return b.changes, func() error {
+		b.stopped = true
+		return nil
+	}, nil
+}
+
+func TestDeviceNotificationAvoidsRepeatedEnumeration(t *testing.T) {
+	b := &notifyingBackend{
+		fakeBackend: fakeBackend{opened: make(chan *fakeDevice, 4)},
+		changes:     make(chan struct{}, 1),
+	}
+	m := newController(context.Background(), b, 10*time.Millisecond)
+	t.Cleanup(func() { m.Close() })
+	awaitSnapshot(t, m, func(ControllerSnapshot) bool { return true })
+	time.Sleep(35 * time.Millisecond)
+	if got := b.seen.Load(); got != 1 {
+		t.Fatalf("idle discovery called %d times", got)
+	}
+
+	b.setDevices(controllerInfo("a", "a", ds4.USB))
+	b.changes <- struct{}{}
+	device := waitFor(t, b.opened)
+	device.input <- ds4.InputState{Valid: true}
+	awaitSnapshot(t, m, func(s ControllerSnapshot) bool { return s.Connected })
+	time.Sleep(35 * time.Millisecond)
+	if got := b.seen.Load(); got != 2 {
+		t.Fatalf("connected controller was enumerated %d times", got)
+	}
+	if err := m.Close(); err != nil || !b.stopped {
+		t.Fatalf("failed to release device notifications: %v", err)
 	}
 }
