@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"shockdock/internal/winio"
+
 	"golang.org/x/sys/windows"
 )
 
@@ -42,10 +44,13 @@ const (
 // Xbox360 owns one virtual controller and its bus connection. Submit and
 // WaitRumble may run concurrently. Use one WaitRumble caller at a time.
 type Xbox360 struct {
-	handle windows.Handle
-	serial uint32
-	ctx    context.Context
-	cancel context.CancelFunc
+	handle      windows.Handle
+	serial      uint32
+	closeSignal windows.Handle
+	submit      *winio.Operation
+	rumble      *winio.Operation
+	submitMu    sync.Mutex
+	rumbleMu    sync.Mutex
 
 	mu        sync.Mutex
 	ops       sync.WaitGroup
@@ -133,8 +138,10 @@ func openTarget(ctx context.Context, handle windows.Handle) (*Xbox360, error) {
 			break
 		}
 
-		lifetime, cancel := context.WithCancel(context.Background())
-		target := &Xbox360{handle: handle, serial: serial, ctx: lifetime, cancel: cancel}
+		target := &Xbox360{handle: handle, serial: serial}
+		if err := target.initIO(); err != nil {
+			return nil, errors.Join(fmt.Errorf("初始化 ViGEmBus I/O：%w", err), target.Close())
+		}
 		ready := request(serial)
 		_, err := deviceControl(ctx, handle, ioctlReady, ready[:], nil)
 		// Drivers before 1.17 do not implement the separate readiness request.
@@ -158,19 +165,47 @@ func request(value uint32) [8]byte {
 	return data
 }
 
+func (x *Xbox360) initIO() error {
+	var err error
+	x.closeSignal, err = windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return err
+	}
+	x.submit, err = winio.NewOperation(20)
+	if err != nil {
+		return err
+	}
+	data := x.submit.Buffer(20)
+	binary.LittleEndian.PutUint32(data[:4], uint32(len(data)))
+	binary.LittleEndian.PutUint32(data[4:8], x.serial)
+	x.rumble, err = winio.NewOperation(12)
+	return err
+}
+
 // Submit sends one complete XInput state. ErrInputNotReady means the driver
 // has no pending USB read and has not updated its cached report.
 func (x *Xbox360) Submit(ctx context.Context, report Report) error {
-	var data [20]byte
-	binary.LittleEndian.PutUint32(data[:4], uint32(len(data)))
-	binary.LittleEndian.PutUint32(data[4:8], x.serial)
+	x.submitMu.Lock()
+	defer x.submitMu.Unlock()
+	if !x.begin() {
+		return context.Canceled
+	}
+	defer x.ops.Done()
+
+	data := x.submit.Buffer(20)
 	binary.LittleEndian.PutUint16(data[8:10], uint16(report.Buttons))
 	data[10], data[11] = report.LeftTrigger, report.RightTrigger
 	binary.LittleEndian.PutUint16(data[12:14], uint16(report.LeftX))
 	binary.LittleEndian.PutUint16(data[14:16], uint16(report.LeftY))
 	binary.LittleEndian.PutUint16(data[16:18], uint16(report.RightX))
 	binary.LittleEndian.PutUint16(data[18:20], uint16(report.RightY))
-	_, err := x.control(ctx, ioctlSubmit, data[:], nil)
+	_, err := x.submit.Transfer(ctx, x.handle, x.closeSignal, func(count *uint32, overlap *windows.Overlapped) error {
+		return windows.DeviceIoControl(x.handle, ioctlSubmit, &data[0], uint32(len(data)), nil, 0, count, overlap)
+	})
+	x.submit.StopWatching()
+	if errors.Is(err, winio.ErrClosing) {
+		return context.Canceled
+	}
 	if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
 		// The XUSB driver returns the status of WdfIoQueueRetrieveNextRequest
 		// before it copies the report into its cache.
@@ -181,10 +216,23 @@ func (x *Xbox360) Submit(ctx context.Context, report Report) error {
 
 // WaitRumble waits for the game's next output report.
 func (x *Xbox360) WaitRumble(ctx context.Context) (Rumble, error) {
-	var data [12]byte
+	x.rumbleMu.Lock()
+	defer x.rumbleMu.Unlock()
+	if !x.begin() {
+		return Rumble{}, context.Canceled
+	}
+	defer x.ops.Done()
+
+	data := x.rumble.Buffer(12)
 	binary.LittleEndian.PutUint32(data[:4], uint32(len(data)))
 	binary.LittleEndian.PutUint32(data[4:8], x.serial)
-	n, err := x.control(ctx, ioctlRumble, data[:], data[:])
+	clear(data[8:])
+	n, err := x.rumble.Transfer(ctx, x.handle, x.closeSignal, func(count *uint32, overlap *windows.Overlapped) error {
+		return windows.DeviceIoControl(x.handle, ioctlRumble, &data[0], uint32(len(data)), &data[0], uint32(len(data)), count, overlap)
+	})
+	if errors.Is(err, winio.ErrClosing) {
+		return Rumble{}, context.Canceled
+	}
 	if err != nil {
 		return Rumble{}, err
 	}
@@ -194,21 +242,14 @@ func (x *Xbox360) WaitRumble(ctx context.Context) (Rumble, error) {
 	return Rumble{Large: data[8], Small: data[9]}, nil
 }
 
-func (x *Xbox360) control(ctx context.Context, code uint32, in, out []byte) (uint32, error) {
+func (x *Xbox360) begin() bool {
 	x.mu.Lock()
+	defer x.mu.Unlock()
 	if x.closing {
-		x.mu.Unlock()
-		return 0, context.Canceled
+		return false
 	}
 	x.ops.Add(1)
-	x.mu.Unlock()
-	defer x.ops.Done()
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(x.ctx, cancel)
-	defer stop()
-	return deviceControl(ctx, x.handle, code, in, out)
+	return true
 }
 
 // Close cancels pending requests and removes the virtual controller.
@@ -216,15 +257,26 @@ func (x *Xbox360) Close() error {
 	x.closeOnce.Do(func() {
 		x.mu.Lock()
 		x.closing = true
-		x.cancel()
 		x.mu.Unlock()
+		if x.closeSignal != 0 {
+			x.closeErr = windows.SetEvent(x.closeSignal)
+		}
 		x.ops.Wait()
+		if x.submit != nil {
+			x.closeErr = errors.Join(x.closeErr, x.submit.Close())
+		}
+		if x.rumble != nil {
+			x.closeErr = errors.Join(x.closeErr, x.rumble.Close())
+		}
+		if x.closeSignal != 0 {
+			x.closeErr = errors.Join(x.closeErr, windows.CloseHandle(x.closeSignal))
+		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		data := request(x.serial)
 		_, err := deviceControl(ctx, x.handle, ioctlUnplug, data[:], nil)
-		x.closeErr = errors.Join(err, windows.CloseHandle(x.handle))
+		x.closeErr = errors.Join(x.closeErr, err, windows.CloseHandle(x.handle))
 	})
 	return x.closeErr
 }

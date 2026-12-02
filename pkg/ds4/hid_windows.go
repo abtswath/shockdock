@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 	"unsafe"
+
+	"shockdock/internal/winio"
 
 	"golang.org/x/sys/windows"
 )
@@ -231,10 +232,13 @@ func (b *windowsBackend) Open(info DeviceInfo) (session, error) {
 		return nil, err
 	}
 
+	connection, err := newWindowsDevice(handle, caps)
+	if err != nil {
+		return nil, err
+	}
 	if info.Connection == Bluetooth {
 		_, featureErr := getFeature(handle, 0x02, int(caps.FeatureLength))
 		if featureErr != nil {
-			connection := &windowsDevice{handle: handle, caps: caps, done: make(chan struct{})}
 			ctx, cancel := context.WithTimeout(context.Background(), hidWriteTimeout)
 			err = connection.Write(ctx, RumbleReport(Bluetooth, 0, 0))
 			cancel()
@@ -242,10 +246,9 @@ func (b *windowsBackend) Open(info DeviceInfo) (session, error) {
 				connection.Close()
 				return nil, fmt.Errorf("启用蓝牙完整报告：%w", err)
 			}
-			return connection, nil
 		}
 	}
-	return &windowsDevice{handle: handle, caps: caps, done: make(chan struct{})}, nil
+	return connection, nil
 }
 
 func openHID(path string, access, flags uint32) (windows.Handle, error) {
@@ -290,89 +293,86 @@ func hidError(operation string, err error) error {
 }
 
 type windowsDevice struct {
-	handle windows.Handle
-	caps   hidDeviceCaps
-	mu     sync.Mutex
-	closed bool
-	done   chan struct{}
-	wg     sync.WaitGroup
+	handle  windows.Handle
+	closing windows.Handle
+	caps    hidDeviceCaps
+	read    *winio.Operation
+	write   *winio.Operation
+	mu      sync.Mutex
+	closed  bool
+	wg      sync.WaitGroup
 }
 
+func newWindowsDevice(handle windows.Handle, caps hidDeviceCaps) (*windowsDevice, error) {
+	closing, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		windows.CloseHandle(handle)
+		return nil, err
+	}
+	read, err := winio.NewOperation(int(caps.InputLength))
+	if err != nil {
+		windows.CloseHandle(closing)
+		windows.CloseHandle(handle)
+		return nil, err
+	}
+	write, err := winio.NewOperation(int(caps.OutputLength))
+	if err != nil {
+		read.Close()
+		windows.CloseHandle(closing)
+		windows.CloseHandle(handle)
+		return nil, err
+	}
+	return &windowsDevice{handle: handle, closing: closing, caps: caps, read: read, write: write}, nil
+}
+
+// The report remains valid until the next Read. Gamepad parses it in place.
 func (d *windowsDevice) Read(ctx context.Context) ([]byte, error) {
-	report := make([]byte, int(d.caps.InputLength))
-	n, err := d.transfer(ctx, report, false)
-	return report[:n], err
+	if !d.begin() {
+		return nil, ErrClosed
+	}
+	defer d.wg.Done()
+	report := d.read.Buffer(int(d.caps.InputLength))
+	n, err := d.read.Transfer(ctx, d.handle, d.closing, func(count *uint32, overlap *windows.Overlapped) error {
+		return windows.ReadFile(d.handle, report, count, overlap)
+	})
+	if errors.Is(err, winio.ErrClosing) {
+		return nil, ErrClosed
+	}
+	if err != nil {
+		return nil, err
+	}
+	return report[:n], nil
+}
+
+func (d *windowsDevice) begin() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return false
+	}
+	d.wg.Add(1)
+	return true
 }
 
 func (d *windowsDevice) Write(ctx context.Context, report []byte) error {
-	length := max(len(report), int(d.caps.OutputLength))
-	buffer := make([]byte, length)
+	if !d.begin() {
+		return ErrClosed
+	}
+	defer d.wg.Done()
+	buffer := d.write.Buffer(max(len(report), int(d.caps.OutputLength)))
 	copy(buffer, report)
-	n, err := d.transfer(ctx, buffer, true)
-	if err == nil && n != len(buffer) {
+	clear(buffer[len(report):])
+	n, err := d.write.Transfer(ctx, d.handle, d.closing, func(count *uint32, overlap *windows.Overlapped) error {
+		return windows.WriteFile(d.handle, buffer, count, overlap)
+	})
+	d.write.StopWatching()
+	if errors.Is(err, winio.ErrClosing) {
+		return ErrClosed
+	}
+	if err == nil && n != uint32(len(buffer)) {
 		return errors.New("HID 输出报告未完整写入")
 	}
 	return err
-}
-
-func (d *windowsDevice) transfer(ctx context.Context, data []byte, write bool) (int, error) {
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return 0, ErrClosed
-	}
-	d.wg.Add(1)
-	d.mu.Unlock()
-	defer d.wg.Done()
-
-	event, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer windows.CloseHandle(event)
-	overlap := &windows.Overlapped{HEvent: event}
-	var count uint32
-	var pinned runtime.Pinner
-	pinned.Pin(overlap)
-	pinned.Pin(&count)
-	if len(data) > 0 {
-		pinned.Pin(&data[0])
-	}
-	defer pinned.Unpin()
-
-	if write {
-		err = windows.WriteFile(d.handle, data, &count, overlap)
-	} else {
-		err = windows.ReadFile(d.handle, data, &count, overlap)
-	}
-	if !errors.Is(err, windows.ERROR_IO_PENDING) {
-		return int(count), err
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			windows.CancelIoEx(d.handle, overlap)
-			windows.GetOverlappedResult(d.handle, overlap, &count, true)
-			return 0, ctx.Err()
-		case <-d.done:
-			windows.CancelIoEx(d.handle, overlap)
-			windows.GetOverlappedResult(d.handle, overlap, &count, true)
-			return 0, ErrClosed
-		default:
-		}
-
-		status, waitErr := windows.WaitForSingleObject(event, 50)
-		if waitErr != nil {
-			windows.CancelIoEx(d.handle, overlap)
-			windows.GetOverlappedResult(d.handle, overlap, &count, true)
-			return 0, waitErr
-		}
-		if status == windows.WAIT_OBJECT_0 {
-			err = windows.GetOverlappedResult(d.handle, overlap, &count, false)
-			return int(count), err
-		}
-	}
 }
 
 func (d *windowsDevice) Close() error {
@@ -382,8 +382,7 @@ func (d *windowsDevice) Close() error {
 		return nil
 	}
 	d.closed = true
-	close(d.done)
-	windows.CancelIoEx(d.handle, nil)
+	signalErr := windows.SetEvent(d.closing)
 	d.wg.Wait()
-	return windows.CloseHandle(d.handle)
+	return errors.Join(signalErr, d.read.Close(), d.write.Close(), windows.CloseHandle(d.closing), windows.CloseHandle(d.handle))
 }

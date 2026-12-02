@@ -40,7 +40,10 @@ func pipeDevice(t *testing.T) (*windowsDevice, windows.Handle) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &windowsDevice{handle: server, caps: hidDeviceCaps{InputLength: 64}, done: make(chan struct{})}
+	d, err := newWindowsDevice(server, hidDeviceCaps{InputLength: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { d.Close() })
 	client, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0)
 	if err != nil {
@@ -68,6 +71,45 @@ func TestWindowsPendingReadCancellation(t *testing.T) {
 	actual, err := d.Read(readCtx)
 	if err != nil || !slices.Equal(actual, want) {
 		t.Fatalf("read after cancellation: %x, %v", actual, err)
+	}
+}
+
+func TestWindowsReusesInputAndClearsOutputPadding(t *testing.T) {
+	d, client := pipeDevice(t)
+	d.caps.OutputLength = 8
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	var first *byte
+	for _, report := range [][]byte{{1, 2, 3}, {4, 5}} {
+		var count uint32
+		if err := windows.WriteFile(client, report, &count, nil); err != nil {
+			t.Fatal(err)
+		}
+		got, err := d.Read(ctx)
+		if err != nil || !slices.Equal(got, report) {
+			t.Fatalf("read: %v, %v", got, err)
+		}
+		if first != nil && first != &got[0] {
+			t.Fatal("read allocated a new report buffer")
+		}
+		first = &got[0]
+	}
+
+	for _, report := range [][]byte{{3, 2, 1, 4}, {5}} {
+		if err := d.Write(ctx, report); err != nil {
+			t.Fatal(err)
+		}
+		var output [8]byte
+		var count uint32
+		if err := windows.ReadFile(client, output[:], &count, nil); err != nil {
+			t.Fatal(err)
+		}
+		var want [8]byte
+		copy(want[:], report)
+		if output != want || count != uint32(len(want)) {
+			t.Fatalf("padded output = %v (%d), want %v", output, count, want)
+		}
 	}
 }
 
