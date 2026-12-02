@@ -233,8 +233,10 @@ type controllerSession struct {
 	xboxCancel   context.CancelFunc
 	xboxFeedback <-chan xbox360Feedback
 	xboxInput    vigembus.Report
+	xboxSent     bool
 	xboxPending  vigembus.Report
 	xboxRetry    <-chan time.Time
+	xboxTimer    *time.Timer
 	xboxRumble   vigembus.Rumble
 }
 
@@ -253,6 +255,7 @@ func (m *DS4Controller) run(backend backend, interval time.Duration) {
 		if s.uiTimer != nil {
 			s.uiTimer.Stop()
 		}
+		s.stopXboxRetry()
 	}()
 	if m.ctx.Err() != nil {
 		return
@@ -457,7 +460,7 @@ func (s *controllerSession) receive(input ds4.InputState) {
 	if s.status.Connected && input == s.input {
 		return
 	}
-	if s.xboxTarget != nil {
+	if s.xboxTarget != nil && (!s.status.Connected || !sameXboxInput(s.input, input)) {
 		s.submitXbox360(xbox360Report(input))
 	}
 	s.input = input

@@ -78,8 +78,9 @@ func (s *controllerSession) closeXbox360() error {
 	s.xboxFeedback = nil
 	s.status.XboxEnabled = false
 	s.xboxInput = vigembus.Report{}
+	s.xboxSent = false
 	s.xboxPending = vigembus.Report{}
-	s.xboxRetry = nil
+	s.stopXboxRetry()
 	if s.xboxRumble != (vigembus.Rumble{}) {
 		s.xboxRumble = vigembus.Rumble{}
 		s.applyGameRumble()
@@ -97,11 +98,12 @@ func (s *controllerSession) submitXbox360(report vigembus.Report) {
 	if s.xboxTarget == nil {
 		return
 	}
-	if s.xboxRetry != nil {
-		s.xboxPending = report
+	if s.xboxSent && report == s.xboxInput {
+		s.stopXboxRetry()
 		return
 	}
-	if report == s.xboxInput {
+	if s.xboxRetry != nil {
+		s.xboxPending = report
 		return
 	}
 	ctx, cancel := context.WithTimeout(s.manager.ctx, 250*time.Millisecond)
@@ -109,13 +111,26 @@ func (s *controllerSession) submitXbox360(report vigembus.Report) {
 	if err := s.xboxTarget.Submit(ctx, report); err != nil {
 		if errors.Is(err, vigembus.ErrInputNotReady) {
 			s.xboxPending = report
-			s.xboxRetry = time.After(4 * time.Millisecond)
+			if s.xboxTimer == nil {
+				s.xboxTimer = time.NewTimer(4 * time.Millisecond)
+			} else {
+				s.xboxTimer.Reset(4 * time.Millisecond)
+			}
+			s.xboxRetry = s.xboxTimer.C
 		} else if s.manager.ctx.Err() == nil {
 			s.failXbox360(err)
 		}
 		return
 	}
 	s.xboxInput = report
+	s.xboxSent = true
+}
+
+func (s *controllerSession) stopXboxRetry() {
+	if s.xboxRetry != nil {
+		s.xboxTimer.Stop()
+		s.xboxRetry = nil
+	}
 }
 
 func (s *controllerSession) retryXbox360Input() {
@@ -153,6 +168,13 @@ var xbox360Buttons = [...]struct {
 	{ds4.L1, vigembus.LeftShoulder}, {ds4.R1, vigembus.RightShoulder},
 	{ds4.L3, vigembus.LeftThumb}, {ds4.R3, vigembus.RightThumb},
 	{ds4.Options, vigembus.Start}, {ds4.Share, vigembus.Back}, {ds4.PS, vigembus.Guide},
+}
+
+func sameXboxInput(a, b ds4.InputState) bool {
+	const unmapped = ds4.L2 | ds4.R2 | ds4.Touchpad
+	return a.Buttons&^unmapped == b.Buttons&^unmapped &&
+		a.LeftStick == b.LeftStick && a.RightStick == b.RightStick &&
+		a.LeftTrigger == b.LeftTrigger && a.RightTrigger == b.RightTrigger
 }
 
 func xbox360Report(input ds4.InputState) vigembus.Report {
