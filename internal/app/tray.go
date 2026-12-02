@@ -31,18 +31,17 @@ func (a *App) createTray() error {
 }
 
 func (a *App) batteryStatus() string {
-	if !a.state.Connected {
+	if !a.status.Connected {
 		return "手柄未连接"
 	}
-	input := a.state.Input
-	if !input.BatteryKnown {
+	if !a.status.BatteryKnown {
 		return "电量未知"
 	}
-	status := fmt.Sprintf("电量：%d%%", input.BatteryPercent)
-	if input.Full {
+	status := fmt.Sprintf("电量：%d%%", a.status.Battery)
+	if a.status.Full {
 		return status + " · 已充满"
 	}
-	if input.Charging {
+	if a.status.Charging {
 		return status + " · 充电中"
 	}
 	return status
@@ -59,7 +58,7 @@ func (a *App) updateTray() {
 	}
 	if a.shouldWarnLowBattery() {
 		notification := mygo.NewNotification(mygo.NotificationOptions{
-			ID:   "shockdock-low-battery-" + a.state.Selected,
+			ID:   "shockdock-low-battery-" + a.status.Selected,
 			Body: "手柄电量低",
 		})
 		notification.OnClick(a.createMainWindow)
@@ -70,12 +69,11 @@ func (a *App) updateTray() {
 }
 
 func (a *App) shouldWarnLowBattery() bool {
-	input := a.state.Input
-	id := a.state.Selected
-	if !a.state.Connected || id == "" || !input.BatteryKnown {
+	id := a.status.Selected
+	if !a.status.Connected || id == "" || !a.status.BatteryKnown {
 		return false
 	}
-	if input.BatteryPercent > 20 {
+	if a.status.Battery > 20 {
 		delete(a.lowBatteryNotified, id)
 		return false
 	}

@@ -36,15 +36,15 @@ func TestXboxSwitchFollowsControllerResult(t *testing.T) {
 	a.settingsPath = filepath.Join(t.TempDir(), "config.json")
 	a.xboxStage = xboxChecking
 	a.xboxRevision = 2
-	a.applyXboxSnapshot(ControllerSnapshot{XboxRevision: 1, XboxEnabled: true})
+	a.applyXboxStatus(controllerStatus{XboxRevision: 1, XboxEnabled: true})
 	if a.xboxOn {
 		t.Fatal("old enable result turned the switch on")
 	}
-	a.applyXboxSnapshot(ControllerSnapshot{XboxRevision: 2, XboxEnabled: true})
+	a.applyXboxStatus(controllerStatus{XboxRevision: 2, XboxEnabled: true})
 	if saved, err := loadSettings(a.settingsPath); !a.xboxOn || err != nil || !saved.EmulateXbox360 {
 		t.Fatalf("enable result was not persisted: %+v, %v", saved, err)
 	}
-	a.applyXboxSnapshot(ControllerSnapshot{XboxRevision: 2, XboxError: "通信失败"})
+	a.applyXboxStatus(controllerStatus{XboxRevision: 2, XboxError: "通信失败"})
 	if saved, err := loadSettings(a.settingsPath); a.xboxOn || err != nil || saved.EmulateXbox360 || a.xboxError != "通信失败" {
 		t.Fatalf("failed controller remained active: %+v, %v", saved, err)
 	}
@@ -116,7 +116,7 @@ func TestXboxProgressDialogAndErrorToast(t *testing.T) {
 	if len(controller.called) != 0 {
 		t.Fatal("download dialog did not block the dashboard")
 	}
-	a.xboxStage = xboxInstalling
+	a.xboxProgress = vigembus.DownloadProgress{Received: 100, Total: 100}
 	view.Frame()
 	if !view.HasText("正在安装 ViGEmBus…") {
 		t.Fatal("installation progress is missing")
@@ -157,7 +157,7 @@ func TestGameRumbleResumesAfterLocalTest(t *testing.T) {
 		t.Fatalf("game zero did not stop vibration: %v", got)
 	}
 	s.receiveXboxFeedback(xbox360Feedback{err: errors.New("driver stopped")})
-	if s.snapshot.XboxError == "" || s.snapshot.XboxEnabled {
+	if s.status.XboxError == "" || s.status.XboxEnabled {
 		t.Fatal("driver error did not clear emulation")
 	}
 }

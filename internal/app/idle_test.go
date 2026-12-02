@@ -38,16 +38,16 @@ func idleSession(t *testing.T) (*controllerSession, *fakeBackend, *fakeDevice) {
 	info := controllerInfo("a", "bt-a", ds4.Bluetooth)
 	b.setDevices(info)
 	s := &controllerSession{
-		manager:   &DS4Controller{ctx: context.Background(), updates: make(chan ControllerSnapshot, 1)},
+		manager:   &DS4Controller{ctx: context.Background(), statuses: make(chan controllerStatus, 1)},
 		backend:   b,
-		snapshot:  ControllerSnapshot{Devices: []ds4.DeviceInfo{info}, Selected: "a"},
-		readings:  make(chan reading, 32),
+		devices:   []ds4.DeviceInfo{info},
+		status:    controllerStatus{Selected: "a"},
 		stopTimer: time.NewTimer(time.Hour),
 	}
 	s.stopTimer.Stop()
 	s.attach(info)
 	d := waitFor(t, b.opened)
-	s.receive(reading{generation: s.generation, input: ds4.InputState{Valid: true}})
+	s.receive(ds4.InputState{Valid: true})
 	t.Cleanup(func() { s.detach() })
 	return s, b, d
 }
@@ -56,10 +56,10 @@ func TestIdleDisconnectAndReconnect(t *testing.T) {
 	s, b, d := idleSession(t)
 	now := time.Now()
 	s.lastActive = now.Add(-idleDisconnectTimeout)
-	s.receive(reading{generation: s.generation, input: ds4.InputState{Valid: true}})
+	s.receive(ds4.InputState{Valid: true})
 	s.checkIdle(now)
-	if len(b.disconnected) != 1 || s.gamepad != nil || s.snapshot.Connected || s.snapshot.Selected != "" {
-		t.Fatalf("idle disconnect failed: %+v, requests: %+v", s.snapshot, b.disconnected)
+	if len(b.disconnected) != 1 || s.gamepad != nil || s.status.Connected || s.status.Selected != "" {
+		t.Fatalf("idle disconnect failed: %+v, requests: %+v", s.status, b.disconnected)
 	}
 	select {
 	case <-d.closed:
@@ -115,7 +115,7 @@ func TestIdleDisconnectSkipsActivePoweredAndUSB(t *testing.T) {
 			case "usb":
 				s.info.Connection = ds4.USB
 			}
-			s.receive(reading{generation: s.generation, input: input})
+			s.receive(input)
 			s.checkIdle(time.Now())
 			if len(b.disconnected) != 0 || s.gamepad == nil {
 				t.Fatal("active/powered/USB controller was disconnected")
@@ -129,7 +129,7 @@ func TestDisconnectFailurePreservesConnection(t *testing.T) {
 	b.disconnectErr = errors.New("radio failure")
 	s.lastActive = time.Now().Add(-idleDisconnectTimeout)
 	s.checkIdle(time.Now())
-	if s.gamepad == nil || !s.snapshot.Connected || s.snapshot.Error == "" {
+	if s.gamepad == nil || !s.status.Connected || s.inputErr == "" {
 		t.Fatal("failed disconnect dropped the active session or hid the error")
 	}
 	s.checkIdle(time.Now().Add(time.Second))
@@ -141,11 +141,11 @@ func TestDisconnectFailurePreservesConnection(t *testing.T) {
 func TestStaleDisconnectCannotTargetNewSelection(t *testing.T) {
 	s, b, _ := idleSession(t)
 	s.handle(command{id: "old-device", disconnect: true})
-	if len(b.disconnected) != 0 || !s.snapshot.Connected {
+	if len(b.disconnected) != 0 || !s.status.Connected {
 		t.Fatal("stale disconnect reached the active device")
 	}
 	s.handle(command{id: "a", disconnect: true})
-	if len(b.disconnected) != 1 || s.snapshot.Connected {
+	if len(b.disconnected) != 1 || s.status.Connected {
 		t.Fatal("manual disconnect did not reach the selected device")
 	}
 }

@@ -58,7 +58,11 @@ func (f *fakeController) Vibrate(id string, left, right byte, duration time.Dura
 	return f.err
 }
 
-func (f *fakeController) Events() <-chan ControllerSnapshot {
+func (f *fakeController) Subscribe() (<-chan ControllerSnapshot, func()) {
+	return nil, func() {}
+}
+
+func (f *fakeController) StatusEvents() <-chan controllerStatus {
 	return nil
 }
 
@@ -78,6 +82,7 @@ func testApp() (*App, *fakeController) {
 		Connected: true,
 		Input:     ds4.InputState{Valid: true, BatteryKnown: true, BatteryPercent: 65},
 	})
+	model.applyStatus(controllerStatus{Selected: "a", Connected: true, BatteryKnown: true, Battery: 65})
 	return model, fake
 }
 
@@ -291,6 +296,8 @@ func TestAppPersistsStrengthAndCopiesSnapshot(t *testing.T) {
 	a, _ := testApp()
 	a.setStrength(75)
 	snapshot := a.state
+	snapshot.Devices = slices.Clone(snapshot.Devices)
+	snapshot.Devices[0].Name = "new controller name"
 	a.applySnapshot(snapshot)
 	if a.strength != 75 {
 		t.Fatalf("input refresh reset strength: %v", a.strength)
@@ -309,17 +316,24 @@ func TestAppCoalescesPendingUIUpdates(t *testing.T) {
 	a := &App{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	events := make(chan ControllerSnapshot)
+	events := make(chan ControllerSnapshot, 1)
 	callbacks := make(chan func(), 4)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		a.listen(ctx, events, func(fn func()) { callbacks <- fn })
+		listenSnapshots(ctx, events, func(fn func()) {
+			finished := make(chan struct{})
+			callbacks <- func() {
+				fn()
+				close(finished)
+			}
+			<-finished
+		}, a.applySnapshot)
 	}()
 	events <- ControllerSnapshot{Selected: "first"}
 	apply := waitFor(t, callbacks)
-	events <- ControllerSnapshot{Selected: "second"}
-	events <- ControllerSnapshot{Selected: "third"}
+	sendLatest(events, ControllerSnapshot{Selected: "second"})
+	sendLatest(events, ControllerSnapshot{Selected: "third"})
 	select {
 	case <-callbacks:
 		t.Fatal("queued multiple UI callbacks")

@@ -124,11 +124,18 @@ func waitFor[T any](t *testing.T, channel <-chan T) T {
 
 func awaitSnapshot(t *testing.T, manager *DS4Controller, predicate func(ControllerSnapshot) bool) ControllerSnapshot {
 	t.Helper()
+	updates, unsubscribe := manager.Subscribe()
+	defer unsubscribe()
+	return awaitUpdate(t, updates, predicate)
+}
+
+func awaitUpdate(t *testing.T, updates <-chan ControllerSnapshot, predicate func(ControllerSnapshot) bool) ControllerSnapshot {
+	t.Helper()
 	timeout := time.NewTimer(3 * time.Second)
 	defer timeout.Stop()
 	for {
 		select {
-		case snapshot, ok := <-manager.Events():
+		case snapshot, ok := <-updates:
 			if !ok {
 				t.Fatal("manager closed unexpectedly")
 			}
@@ -294,14 +301,58 @@ func TestOpenFailureRetriesAndWriteFailureStops(t *testing.T) {
 }
 
 func TestStaleReaderCannotOverwriteSelection(t *testing.T) {
-	s := controllerSession{
-		generation: 2,
-		gamepad:    &fakeDevice{},
-		snapshot:   ControllerSnapshot{Selected: "b", Input: ds4.InputState{Buttons: ds4.Square}},
+	b := &fakeBackend{opened: make(chan *fakeDevice, 4)}
+	b.setDevices(controllerInfo("a", "a", ds4.USB), controllerInfo("b", "b", ds4.USB))
+	m := newController(context.Background(), b, time.Hour)
+	t.Cleanup(func() { m.Close() })
+	first := waitFor(t, b.opened)
+	if err := m.Select("b"); err != nil {
+		t.Fatal(err)
 	}
-	s.receive(reading{generation: 1, input: ds4.InputState{Valid: true}})
-	s.receive(reading{generation: 1, err: errors.New("old controllerSession failed")})
-	if s.snapshot.Selected != "b" || s.snapshot.Input.Buttons != ds4.Square || s.snapshot.Error != "" {
-		t.Fatalf("stale controllerSession changed current state: %+v", s.snapshot)
+	second := waitFor(t, b.opened)
+	first.input <- ds4.InputState{Buttons: ds4.Cross}
+	first.disconnect(errors.New("old controllerSession failed"))
+	second.input <- ds4.InputState{Buttons: ds4.Square}
+	state := awaitSnapshot(t, m, func(state ControllerSnapshot) bool { return state.Connected })
+	if state.Selected != "b" || state.Input.Buttons != ds4.Square || state.Error != "" {
+		t.Fatalf("stale channel affected the current device: %+v", state)
+	}
+}
+
+func TestWindowSubscriptionResumesWithCurrentInput(t *testing.T) {
+	b := &fakeBackend{opened: make(chan *fakeDevice, 4)}
+	b.setDevices(controllerInfo("a", "a", ds4.USB))
+	m := newController(context.Background(), b, time.Hour)
+	t.Cleanup(func() { m.Close() })
+	d := waitFor(t, b.opened)
+	updates, unsubscribe := m.Subscribe()
+	defer unsubscribe()
+	d.input <- ds4.InputState{Valid: true, Buttons: ds4.Cross}
+	awaitUpdate(t, updates, func(s ControllerSnapshot) bool { return s.Input.Pressed(ds4.Cross) })
+
+	unsubscribe()
+	want := ds4.InputState{
+		Valid: true, Buttons: ds4.Square, BatteryKnown: true, BatteryPercent: 15,
+		Touches: [2]ds4.TouchPoint{{Active: true, X: 200, Y: 400}},
+	}
+	d.input <- want
+	for {
+		status := waitFor(t, m.StatusEvents())
+		if status.BatteryKnown && status.Battery == 15 {
+			break
+		}
+	}
+	select {
+	case got := <-updates:
+		t.Fatalf("unsubscribed window received an update: %+v", got)
+	case <-d.closed:
+		t.Fatal("closing the subscription disconnected the controller")
+	case <-time.After(35 * time.Millisecond):
+	}
+
+	reopened, stop := m.Subscribe()
+	defer stop()
+	if got := waitFor(t, reopened); !got.Connected || got.Input != want {
+		t.Fatalf("reopening used stale input: %+v", got)
 	}
 }

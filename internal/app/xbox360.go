@@ -28,16 +28,16 @@ type xbox360Feedback struct {
 }
 
 func (s *controllerSession) changeXbox360(change xbox360Change) {
-	s.snapshot.XboxRevision = change.revision
-	s.snapshot.XboxError = ""
+	s.status.XboxRevision = change.revision
+	s.status.XboxError = ""
 	if err := s.closeXbox360(); err != nil {
-		s.snapshot.XboxError = fmt.Sprintf("关闭 Xbox 360 模拟失败：%v", err)
+		s.status.XboxError = fmt.Sprintf("关闭 Xbox 360 模拟失败：%v", err)
 	}
 	if change.target != nil {
 		s.xboxTarget = change.target
-		s.snapshot.XboxEnabled = true
-		if s.snapshot.Connected {
-			s.submitXbox360(xbox360Report(s.snapshot.Input))
+		s.status.XboxEnabled = true
+		if s.status.Connected {
+			s.submitXbox360(xbox360Report(s.input))
 		}
 		if s.xboxTarget != nil {
 			ctx, cancel := context.WithCancel(s.manager.ctx)
@@ -76,7 +76,7 @@ func (s *controllerSession) closeXbox360() error {
 		s.xboxCancel = nil
 	}
 	s.xboxFeedback = nil
-	s.snapshot.XboxEnabled = false
+	s.status.XboxEnabled = false
 	s.xboxInput = vigembus.Report{}
 	s.xboxPending = vigembus.Report{}
 	s.xboxRetry = nil
@@ -90,7 +90,7 @@ func (s *controllerSession) closeXbox360() error {
 }
 
 func (s *controllerSession) failXbox360(err error) {
-	s.snapshot.XboxError = fmt.Sprintf("Xbox 360 模拟通信失败：%v", errors.Join(err, s.closeXbox360()))
+	s.status.XboxError = fmt.Sprintf("Xbox 360 模拟通信失败：%v", errors.Join(err, s.closeXbox360()))
 }
 
 func (s *controllerSession) submitXbox360(report vigembus.Report) {
@@ -127,7 +127,7 @@ func (s *controllerSession) retryXbox360Input() {
 func (s *controllerSession) receiveXboxFeedback(feedback xbox360Feedback) {
 	if feedback.err != nil {
 		s.failXbox360(feedback.err)
-	} else if s.gamepad != nil && s.snapshot.Connected && s.xboxRumble != feedback.rumble {
+	} else if s.gamepad != nil && s.status.Connected && s.xboxRumble != feedback.rumble {
 		s.xboxRumble = feedback.rumble
 		s.applyGameRumble()
 	}
@@ -139,7 +139,7 @@ func (s *controllerSession) applyGameRumble() {
 		return
 	}
 	if err := s.writeRumble(s.xboxRumble.Large, s.xboxRumble.Small); err != nil {
-		s.snapshot.Error = fmt.Sprintf("更新振动失败：%v", err)
+		s.inputErr = fmt.Sprintf("更新振动失败：%v", err)
 		s.stopTimer.Reset(time.Second)
 	}
 }

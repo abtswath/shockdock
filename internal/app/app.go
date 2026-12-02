@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"shockdock/pkg/ds4"
@@ -25,17 +24,22 @@ type App struct {
 	tray        *mygo.Tray
 	batteryItem *mygo.MenuItem
 	quitting    bool
+	stopWindow  func()
+	placement   windowPlacement
+	maximized   bool
 	drawing     controllerDrawing
 
-	controller   DeviceController
-	settings     settings
-	settingsPath string
-	xboxStage    xbox360Stage
-	xboxRevision uint64
-	xboxOn       bool
-	xboxError    string
-	xboxProgress vigembus.DownloadProgress
-	xboxWork     sync.WaitGroup
+	controller     DeviceController
+	status         controllerStatus
+	settings       settings
+	settingsPath   string
+	xboxStage      xbox360Stage
+	xboxRevision   uint64
+	xboxOn         bool
+	xboxError      string
+	xboxProgressMu sync.Mutex
+	xboxProgress   vigembus.DownloadProgress
+	xboxWork       sync.WaitGroup
 
 	state              ControllerSnapshot
 	strength           float64
@@ -73,12 +77,34 @@ func New() *App {
 }
 
 func (a *App) createMainWindow() {
+	if a.quitting {
+		return
+	}
 	if a.window != nil {
 		a.window.Show()
 		a.window.Focus()
 		return
 	}
-	a.window = mygo.NewWindow(mygo.WindowOptions{
+	if a.stopWindow != nil {
+		return
+	}
+
+	ctx, cancel := context.WithCancel(a.Context)
+	updates, unsubscribe := a.controller.Subscribe()
+	a.stopWindow = func() {
+		cancel()
+		unsubscribe()
+	}
+	go listenSnapshots(ctx, updates, mygo.RunOnMain, func(snapshot ControllerSnapshot) {
+		a.applySnapshot(snapshot)
+		if a.window == nil {
+			a.openWindow()
+		}
+	})
+}
+
+func (a *App) openWindow() {
+	window := mygo.NewWindow(mygo.WindowOptions{
 		Title:          "ShockDock",
 		Content:        ui.View(a.view),
 		MinWidth:       800,
@@ -86,18 +112,54 @@ func (a *App) createMainWindow() {
 		Width:          960,
 		Height:         760,
 		UseContentSize: true,
+		Hidden:         true,
 	})
-	a.window.OnClose(a.closeWindow)
-	a.window.OnClosed(func() {
+	a.window = window
+	window.OnClose(func(e *mygo.CloseEvent) {
+		a.placement.capture(window, a.maximized)
+	})
+	window.OnMinimize(func() {
+		// Leave the native minimize callback before destroying its window.
+		window.Update(func() {
+			if a.window == window && !a.quitting && window.IsMinimized() {
+				a.placement.capture(window, a.maximized)
+				window.Destroy()
+			}
+		})
+	})
+	window.OnMaximize(func() {
+		a.maximized = true
+	})
+	window.OnUnmaximize(func() {
+		a.maximized = false
+	})
+	window.OnClosed(func() {
 		a.window = nil
+		a.releaseWindow()
 	})
-	a.window.Center()
-	a.window.Focus()
+	if !a.placement.restore(window) {
+		window.Center()
+		window.Show()
+	}
+}
+
+func (a *App) releaseWindow() {
+	if a.stopWindow != nil {
+		a.stopWindow()
+		a.stopWindow = nil
+	}
+	a.state = ControllerSnapshot{}
+	a.selecting = ""
+	a.touchTrails = [2][]touchSample{}
+	a.drawing = controllerDrawing{}
 }
 
 func (a *App) Run() error {
 	var startupErr error
 	a.App.SetName("ShockDock")
+	a.App.OnWindowAllClosed(func() {
+		// The tray owns the application lifetime.
+	})
 	a.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		a.quitting = true
 	})
@@ -105,6 +167,7 @@ func (a *App) Run() error {
 		a.quitting = false
 	})
 	a.App.OnWillQuit(func(e *mygo.QuitEvent) {
+		a.releaseWindow()
 		if a.tray != nil {
 			a.tray.Destroy()
 		}
@@ -114,8 +177,10 @@ func (a *App) Run() error {
 			a.App.Quit()
 			return
 		}
-		a.createMainWindow()
-		go a.listen(a.Context, a.controller.Events(), mygo.RunOnMain)
+		go a.listenStatus()
+		if !a.settings.StartInTray {
+			a.createMainWindow()
+		}
 	})
 	err := a.App.Run()
 	a.cancel()
@@ -123,11 +188,34 @@ func (a *App) Run() error {
 	return errors.Join(startupErr, err, a.controller.Close())
 }
 
-func (a *App) closeWindow(e *mygo.CloseEvent) {
-	if !a.quitting && a.tray != nil {
-		e.PreventDefault()
-		e.Window.Hide()
+func (a *App) listenStatus() {
+	events := a.controller.StatusEvents()
+	for {
+		select {
+		case <-a.Context.Done():
+			return
+		case status, ok := <-events:
+			if !ok {
+				return
+			}
+			mygo.RunOnMain(func() {
+				if !a.quitting && a.Context.Err() == nil {
+					a.applyStatus(status)
+				}
+			})
+		}
 	}
+}
+
+func (a *App) applyStatus(status controllerStatus) {
+	a.status = status
+	a.applyXboxStatus(status)
+	if !status.Connected {
+		a.declineXboxInstall()
+	} else if a.xboxRevision == 0 && a.settings.EmulateXbox360 {
+		a.startXbox360(true)
+	}
+	a.updateTray()
 }
 
 func (a *App) view(c *ui.Context) {
@@ -210,7 +298,6 @@ func (a *App) selectDevice(id string) {
 	a.state.Connected = false
 	a.state.Input = ds4.InputState{}
 	a.touchTrails = [2][]touchSample{}
-	a.updateTray()
 	a.invalidate()
 }
 
@@ -246,7 +333,6 @@ func (a *App) vibrate(left, right bool) {
 }
 
 func (a *App) applySnapshot(snapshot ControllerSnapshot) {
-	a.applyXboxSnapshot(snapshot)
 	if a.selecting != "" && snapshot.Selected != a.selecting && snapshot.Error == "" {
 		for _, info := range snapshot.Devices {
 			if info.ID == a.selecting {
@@ -257,24 +343,21 @@ func (a *App) applySnapshot(snapshot ControllerSnapshot) {
 	if snapshot.Error != "" && (snapshot.Error != a.state.Error || snapshot.Selected != a.state.Selected) {
 		a.showError(snapshot.Error)
 	}
-	a.updateTouchTrails(snapshot, time.Now())
-	a.selecting = ""
-	a.state = snapshot
-	a.state.Devices = slices.Clone(snapshot.Devices)
-	if !a.ready() {
-		a.declineXboxInstall()
-	} else if a.xboxRevision == 0 && a.settings.EmulateXbox360 {
-		a.startXbox360(true)
+	if snapshot.Connected != a.state.Connected || snapshot.Selected != a.state.Selected ||
+		snapshot.Input.Touches != a.state.Input.Touches {
+		a.updateTouchTrails(snapshot, time.Now())
 	}
-	a.updateTray()
+	a.selecting = ""
+	if slices.Equal(snapshot.Devices, a.state.Devices) {
+		snapshot.Devices = a.state.Devices
+	} else {
+		snapshot.Devices = slices.Clone(snapshot.Devices)
+	}
+	a.state = snapshot
 	a.invalidate()
 }
 
-func (a *App) listen(ctx context.Context, events <-chan ControllerSnapshot, dispatch func(func())) {
-	ticker := time.NewTicker(time.Second / 60)
-	defer ticker.Stop()
-	var latest atomic.Pointer[ControllerSnapshot]
-	var scheduled atomic.Bool
+func listenSnapshots(ctx context.Context, events <-chan ControllerSnapshot, dispatch func(func()), apply func(ControllerSnapshot)) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -283,16 +366,19 @@ func (a *App) listen(ctx context.Context, events <-chan ControllerSnapshot, disp
 			if !ok {
 				return
 			}
-			latest.Store(&snapshot)
-		case <-ticker.C:
-			if latest.Load() != nil && scheduled.CompareAndSwap(false, true) {
-				dispatch(func() {
-					defer scheduled.Store(false)
-					if snapshot := latest.Swap(nil); snapshot != nil && ctx.Err() == nil {
-						a.applySnapshot(*snapshot)
+			dispatch(func() {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case latest, ok := <-events:
+					if ok {
+						snapshot = latest
 					}
-				})
-			}
+				default:
+				}
+				apply(snapshot)
+			})
 		}
 	}
 }

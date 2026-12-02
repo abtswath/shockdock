@@ -20,8 +20,11 @@ func TestBatteryStatus(t *testing.T) {
 		{true, ds4.InputState{BatteryKnown: true, BatteryPercent: 100, Full: true}, "电量：100% · 已充满"},
 	}
 	for _, test := range cases {
-		a.state.Connected = test.connected
-		a.state.Input = test.input
+		a.status.Connected = test.connected
+		a.status.BatteryKnown = test.input.BatteryKnown
+		a.status.Battery = test.input.BatteryPercent
+		a.status.Charging = test.input.Charging
+		a.status.Full = test.input.Full
 		if got := a.batteryStatus(); got != test.want {
 			t.Errorf("battery status: %q, want %q", got, test.want)
 		}
@@ -30,34 +33,34 @@ func TestBatteryStatus(t *testing.T) {
 
 func TestLowBatteryWarning(t *testing.T) {
 	a, _ := testApp()
-	a.state.Input.BatteryPercent = 21
+	a.status.Battery = 21
 	if a.shouldWarnLowBattery() {
 		t.Fatal("warned above threshold")
 	}
-	a.state.Input.BatteryPercent = 20
+	a.status.Battery = 20
 	if !a.shouldWarnLowBattery() {
 		t.Fatal("missing low battery warning")
 	}
 	for _, percent := range []int{20, 15, 5} {
-		a.state.Input.BatteryPercent = percent
+		a.status.Battery = percent
 		if a.shouldWarnLowBattery() {
 			t.Fatal("repeated low battery warning")
 		}
 	}
-	a.state.Connected = false
+	a.status.Connected = false
 	a.shouldWarnLowBattery()
-	a.state.Connected = true
+	a.status.Connected = true
 	if a.shouldWarnLowBattery() {
 		t.Fatal("reconnecting repeated the warning")
 	}
-	a.state.Selected = "b"
+	a.status.Selected = "b"
 	if !a.shouldWarnLowBattery() {
 		t.Fatal("second device did not get its own warning")
 	}
-	a.state.Selected = "a"
-	a.state.Input.BatteryPercent = 50
+	a.status.Selected = "a"
+	a.status.Battery = 50
 	a.shouldWarnLowBattery()
-	a.state.Input.BatteryPercent = 15
+	a.status.Battery = 15
 	if !a.shouldWarnLowBattery() {
 		t.Fatal("battery recovery did not rearm the warning")
 	}
@@ -67,14 +70,14 @@ func TestLowBatteryWarningRequiresKnownDevice(t *testing.T) {
 	for _, mode := range []string{"disconnected", "unknown", "unselected"} {
 		t.Run(mode, func(t *testing.T) {
 			a, _ := testApp()
-			a.state.Input.BatteryPercent = 15
+			a.status.Battery = 15
 			switch mode {
 			case "disconnected":
-				a.state.Connected = false
+				a.status.Connected = false
 			case "unknown":
-				a.state.Input.BatteryKnown = false
+				a.status.BatteryKnown = false
 			case "unselected":
-				a.state.Selected = ""
+				a.status.Selected = ""
 			}
 			if a.shouldWarnLowBattery() {
 				t.Fatal("unexpected warning")
@@ -85,8 +88,8 @@ func TestLowBatteryWarningRequiresKnownDevice(t *testing.T) {
 
 func TestLowBatteryWhileCharging(t *testing.T) {
 	a, _ := testApp()
-	a.state.Input.BatteryPercent = 20
-	a.state.Input.Charging = true
+	a.status.Battery = 20
+	a.status.Charging = true
 	if !a.shouldWarnLowBattery() {
 		t.Fatal("missing warning at the threshold while charging")
 	}

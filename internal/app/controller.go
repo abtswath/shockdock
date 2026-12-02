@@ -1,12 +1,12 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"sync/atomic"
 	"time"
 
@@ -23,16 +23,26 @@ type DeviceController interface {
 	SetXbox360(uint64, xbox360Target) error
 	Call(string) error
 	Vibrate(string, byte, byte, time.Duration) error
-	Events() <-chan ControllerSnapshot
+	Subscribe() (<-chan ControllerSnapshot, func())
+	StatusEvents() <-chan controllerStatus
 	Close() error
 }
 
 type ControllerSnapshot struct {
-	Devices      []ds4.DeviceInfo
+	Devices   []ds4.DeviceInfo
+	Selected  string
+	Connected bool
+	Input     ds4.InputState
+	Error     string
+}
+
+type controllerStatus struct {
 	Selected     string
 	Connected    bool
-	Input        ds4.InputState
-	Error        string
+	BatteryKnown bool
+	Battery      int
+	Charging     bool
+	Full         bool
 	XboxRevision uint64
 	XboxEnabled  bool
 	XboxError    string
@@ -80,17 +90,17 @@ type command struct {
 	duration   time.Duration
 }
 
-type reading struct {
-	generation uint64
-	input      ds4.InputState
-	err        error
+type uiSubscription struct {
+	updates chan ControllerSnapshot
 }
 
 type DS4Controller struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	done        chan struct{}
-	updates     chan ControllerSnapshot
+	statuses    chan controllerStatus
+	ui          atomic.Pointer[uiSubscription]
+	uiChanges   chan struct{}
 	commands    chan command
 	xboxChanges chan xbox360Change
 	closeErr    error
@@ -107,7 +117,8 @@ func newController(ctx context.Context, backend backend, interval time.Duration)
 		ctx:         ctx,
 		cancel:      cancel,
 		done:        make(chan struct{}),
-		updates:     make(chan ControllerSnapshot, 1),
+		statuses:    make(chan controllerStatus, 1),
+		uiChanges:   make(chan struct{}, 1),
 		commands:    make(chan command, 16),
 		xboxChanges: make(chan xbox360Change),
 	}
@@ -115,8 +126,28 @@ func newController(ctx context.Context, backend backend, interval time.Duration)
 	return m
 }
 
-func (m *DS4Controller) Events() <-chan ControllerSnapshot {
-	return m.updates
+// Subscribe replaces the current window subscription. The consumer stops
+// reading when it unsubscribes.
+func (m *DS4Controller) Subscribe() (<-chan ControllerSnapshot, func()) {
+	subscription := &uiSubscription{updates: make(chan ControllerSnapshot, 1)}
+	m.ui.Store(subscription)
+	m.notifyUIChange()
+	return subscription.updates, func() {
+		if m.ui.CompareAndSwap(subscription, nil) {
+			m.notifyUIChange()
+		}
+	}
+}
+
+func (m *DS4Controller) notifyUIChange() {
+	select {
+	case m.uiChanges <- struct{}{}:
+	default:
+	}
+}
+
+func (m *DS4Controller) StatusEvents() <-chan controllerStatus {
+	return m.statuses
 }
 
 func (m *DS4Controller) Select(id string) error {
@@ -176,14 +207,18 @@ func (m *DS4Controller) Close() error {
 type controllerSession struct {
 	manager      *DS4Controller
 	backend      backend
-	snapshot     ControllerSnapshot
-	last         ControllerSnapshot
-	published    bool
+	devices      []ds4.DeviceInfo
+	status       controllerStatus
+	lastStatus   controllerStatus
+	input        ds4.InputState
+	inputErr     string
+	ui           *uiSubscription
+	lastUI       ControllerSnapshot
+	uiTimer      *time.Timer
+	uiTick       <-chan time.Time
 	gamepad      gamepad
 	info         ds4.DeviceInfo
-	cancelRead   context.CancelFunc
-	readings     chan reading
-	generation   uint64
+	inputs       <-chan ds4.InputState
 	lastInput    time.Time
 	lastActive   time.Time
 	suspended    map[string]bool
@@ -200,25 +235,28 @@ type controllerSession struct {
 
 func (m *DS4Controller) run(backend backend, interval time.Duration) {
 	defer close(m.done)
-	defer close(m.updates)
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	defer close(m.statuses)
 
 	s := &controllerSession{
 		manager:   m,
 		backend:   backend,
-		readings:  make(chan reading, 32),
 		stopTimer: time.NewTimer(time.Hour),
 	}
 	s.stopTimer.Stop()
 	defer s.stopTimer.Stop()
+	defer func() {
+		if s.uiTimer != nil {
+			s.uiTimer.Stop()
+		}
+	}()
 	if m.ctx.Err() != nil {
 		return
 	}
-	s.publish()
-	s.refresh()
 
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	s.refresh()
 	for {
 		select {
 		case <-m.ctx.Done():
@@ -227,10 +265,17 @@ func (m *DS4Controller) run(backend backend, interval time.Duration) {
 		case <-ticker.C:
 			if s.gamepad != nil && time.Since(s.lastInput) > 3*time.Second {
 				s.detach()
-				s.snapshot.Error = "手柄输入超时，正在重连"
+				s.inputErr = "手柄输入超时，正在重连"
 			}
 			s.checkIdle(time.Now())
 			s.refresh()
+		case <-m.uiChanges:
+			s.updateSubscription()
+		case <-s.uiTick:
+			s.uiTick = nil
+			if s.uiChanged() {
+				s.sendSnapshot()
+			}
 		case cmd := <-m.commands:
 			s.handle(cmd)
 		case change := <-m.xboxChanges:
@@ -239,8 +284,12 @@ func (m *DS4Controller) run(backend backend, interval time.Duration) {
 			s.receiveXboxFeedback(feedback)
 		case <-s.xboxRetry:
 			s.retryXbox360Input()
-		case input := <-s.readings:
-			s.receive(input)
+		case input, ok := <-s.inputs:
+			if ok {
+				s.receive(input)
+			} else {
+				s.readFailed()
+			}
 		case <-s.stopTimer.C:
 			s.vibrating = false
 			s.applyGameRumble()
@@ -252,7 +301,7 @@ func (m *DS4Controller) run(backend backend, interval time.Duration) {
 func (s *controllerSession) refresh() {
 	devices, err := s.backend.Enumerate()
 	if err != nil {
-		s.snapshot.Error = fmt.Sprintf("发现手柄失败：%v", err)
+		s.inputErr = fmt.Sprintf("发现手柄失败：%v", err)
 		s.publish()
 		return
 	}
@@ -267,21 +316,24 @@ func (s *controllerSession) refresh() {
 	devices = slices.DeleteFunc(devices, func(info ds4.DeviceInfo) bool {
 		return s.suspended[info.Path]
 	})
-	s.snapshot.Devices = preferredDevices(devices)
+	devices = preferredDevices(devices)
+	if !slices.Equal(s.devices, devices) {
+		s.devices = devices
+	}
 	var selected ds4.DeviceInfo
-	for _, info := range s.snapshot.Devices {
-		if info.ID == s.snapshot.Selected {
+	for _, info := range s.devices {
+		if info.ID == s.status.Selected {
 			selected = info
 			break
 		}
 	}
-	if selected.ID == "" && len(s.snapshot.Devices) > 0 {
-		selected = s.snapshot.Devices[0]
+	if selected.ID == "" && len(s.devices) > 0 {
+		selected = s.devices[0]
 	}
 
-	if selected.ID != s.snapshot.Selected || (s.gamepad != nil && selected.Path != s.info.Path) {
+	if selected.ID != s.status.Selected || (s.gamepad != nil && selected.Path != s.info.Path) {
 		s.detach()
-		s.snapshot.Selected = selected.ID
+		s.status.Selected = selected.ID
 	}
 	if selected.ID != "" && s.gamepad == nil {
 		s.attach(selected)
@@ -290,6 +342,9 @@ func (s *controllerSession) refresh() {
 }
 
 func preferredDevices(devices []ds4.DeviceInfo) []ds4.DeviceInfo {
+	if len(devices) < 2 {
+		return devices
+	}
 	byID := make(map[string]ds4.DeviceInfo)
 	for _, info := range devices {
 		previous, exists := byID[info.ID]
@@ -302,55 +357,25 @@ func preferredDevices(devices []ds4.DeviceInfo) []ds4.DeviceInfo {
 	for _, info := range byID {
 		result = append(result, info)
 	}
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].ID < result[j].ID
+	slices.SortFunc(result, func(a, b ds4.DeviceInfo) int {
+		return cmp.Compare(a.ID, b.ID)
 	})
 	return result
 }
 
 func (s *controllerSession) attach(info ds4.DeviceInfo) {
-	ctx, cancel := context.WithCancel(s.manager.ctx)
-	connection, err := s.backend.Open(ctx, info)
+	connection, err := s.backend.Open(s.manager.ctx, info)
 	if err != nil {
-		cancel()
-		s.snapshot.Error = fmt.Sprintf("连接手柄失败：%v", err)
+		s.inputErr = fmt.Sprintf("连接手柄失败：%v", err)
 		return
 	}
 
 	s.gamepad = connection
 	s.info = info
-	s.snapshot.Error = ""
+	s.inputErr = ""
 	s.lastInput = time.Now()
 	s.lastActive = s.lastInput
-	s.generation++
-	s.cancelRead = cancel
-	generation := s.generation
-
-	go func() {
-		for {
-			var value reading
-			select {
-			case input, ok := <-connection.Inputs():
-				value = reading{generation: generation, input: input}
-				if !ok {
-					value.err = connection.Err()
-					if value.err == nil {
-						value.err = errControllerDisconnected
-					}
-				}
-			case <-ctx.Done():
-				return
-			}
-			select {
-			case s.readings <- value:
-			case <-ctx.Done():
-				return
-			}
-			if value.err != nil {
-				return
-			}
-		}
-	}()
+	s.inputs = connection.Inputs()
 }
 
 func (s *controllerSession) detach() error {
@@ -360,49 +385,51 @@ func (s *controllerSession) detach() error {
 		if s.vibrating || s.xboxRumble != (vigembus.Rumble{}) {
 			stopErr = s.writeRumble(0, 0)
 		}
-		s.cancelRead()
+		s.inputs = nil
 		closeErr = s.gamepad.Close()
 		s.gamepad = nil
 	}
 
-	s.generation++
 	s.vibrating = false
 	s.xboxRumble = vigembus.Rumble{}
-	s.snapshot.Connected = false
-	s.snapshot.Input = ds4.InputState{}
+	s.status.Connected = false
+	s.input = ds4.InputState{}
 	if s.manager.ctx.Err() == nil {
 		s.submitXbox360(vigembus.Report{})
 	}
 	return errors.Join(stopErr, closeErr)
 }
 
-func (s *controllerSession) receive(input reading) {
-	if input.generation != s.generation || s.gamepad == nil {
-		return
+func (s *controllerSession) readFailed() {
+	err := s.gamepad.Err()
+	if err == nil {
+		err = errControllerDisconnected
 	}
-	if input.err != nil {
-		s.detach()
-		s.snapshot.Error = fmt.Sprintf("手柄已断开：%v", input.err)
-		s.publish()
-		return
-	}
+	s.detach()
+	s.inputErr = fmt.Sprintf("手柄已断开：%v", err)
+	s.publish()
+}
 
+func (s *controllerSession) receive(input ds4.InputState) {
 	s.lastInput = time.Now()
-	if input.input.PowerConnected || activeInput(input.input) {
+	if s.info.Connection == ds4.Bluetooth && (input.PowerConnected || activeInput(input)) {
 		s.lastActive = s.lastInput
 	}
-	s.snapshot.Input = input.input
-	s.snapshot.Connected = true
-	if s.xboxTarget != nil {
-		s.submitXbox360(xbox360Report(input.input))
+	if s.status.Connected && input == s.input {
+		return
 	}
+	if s.xboxTarget != nil {
+		s.submitXbox360(xbox360Report(input))
+	}
+	s.input = input
+	s.status.Connected = true
 	s.publish()
 }
 
 func (s *controllerSession) handle(cmd command) {
 	if cmd.disconnect {
-		if s.gamepad == nil || !s.snapshot.Connected || cmd.id != s.snapshot.Selected {
-			s.snapshot.Error = errControllerDisconnected.Error()
+		if s.gamepad == nil || !s.status.Connected || cmd.id != s.status.Selected {
+			s.inputErr = errControllerDisconnected.Error()
 		} else {
 			s.disconnect()
 		}
@@ -410,28 +437,28 @@ func (s *controllerSession) handle(cmd command) {
 		return
 	}
 	if cmd.selectID {
-		for _, info := range s.snapshot.Devices {
+		for _, info := range s.devices {
 			if info.ID == cmd.id {
-				if cmd.id != s.snapshot.Selected || s.gamepad == nil {
+				if cmd.id != s.status.Selected || s.gamepad == nil {
 					s.detach()
-					s.snapshot.Selected = cmd.id
+					s.status.Selected = cmd.id
 					s.attach(info)
 				}
 				s.publish()
 				return
 			}
 		}
-		s.snapshot.Error = "所选手柄已断开"
-	} else if s.gamepad == nil || !s.snapshot.Connected || cmd.id != s.snapshot.Selected {
-		s.snapshot.Error = errControllerDisconnected.Error()
+		s.inputErr = "所选手柄已断开"
+	} else if s.gamepad == nil || !s.status.Connected || cmd.id != s.status.Selected {
+		s.inputErr = errControllerDisconnected.Error()
 	} else {
 		s.lastActive = time.Now()
 		s.vibrating = true
 		s.stopTimer.Reset(cmd.duration)
 		if err := s.writeRumble(cmd.left, cmd.right); err != nil {
-			s.snapshot.Error = fmt.Sprintf("振动失败：%v", err)
+			s.inputErr = fmt.Sprintf("振动失败：%v", err)
 		} else {
-			s.snapshot.Error = ""
+			s.inputErr = ""
 		}
 	}
 	s.publish()
@@ -448,7 +475,7 @@ func activeInput(input ds4.InputState) bool {
 }
 
 func (s *controllerSession) checkIdle(now time.Time) {
-	if s.gamepad == nil || !s.snapshot.Connected || s.info.Connection != ds4.Bluetooth || s.snapshot.Input.PowerConnected {
+	if s.gamepad == nil || !s.status.Connected || s.info.Connection != ds4.Bluetooth || s.input.PowerConnected {
 		return
 	}
 	timeout := time.Duration(s.manager.idleTimeout.Load())
@@ -462,7 +489,7 @@ func (s *controllerSession) checkIdle(now time.Time) {
 
 func (s *controllerSession) disconnect() {
 	if s.info.Connection != ds4.Bluetooth {
-		s.snapshot.Error = "仅支持主动断开蓝牙手柄"
+		s.inputErr = "仅支持主动断开蓝牙手柄"
 		return
 	}
 	if s.vibrating {
@@ -472,7 +499,7 @@ func (s *controllerSession) disconnect() {
 		}
 	}
 	if err := s.backend.Disconnect(s.info); err != nil {
-		s.snapshot.Error = fmt.Sprintf("断开手柄失败：%v", err)
+		s.inputErr = fmt.Sprintf("断开手柄失败：%v", err)
 		s.lastActive = time.Now()
 		return
 	}
@@ -481,10 +508,10 @@ func (s *controllerSession) disconnect() {
 	}
 	s.suspended[s.info.Path] = true
 	err := s.detach()
-	s.snapshot.Selected = ""
-	s.snapshot.Error = ""
+	s.status.Selected = ""
+	s.inputErr = ""
 	if err != nil {
-		s.snapshot.Error = fmt.Sprintf("释放手柄连接失败：%v", err)
+		s.inputErr = fmt.Sprintf("释放手柄连接失败：%v", err)
 	}
 	s.refresh()
 }
@@ -496,23 +523,81 @@ func (s *controllerSession) writeRumble(left, right byte) error {
 }
 
 func (s *controllerSession) publish() {
-	value := s.snapshot
-	if s.published && s.last.Selected == value.Selected && s.last.Connected == value.Connected &&
-		s.last.Input == value.Input && s.last.Error == value.Error && s.last.XboxRevision == value.XboxRevision &&
-		s.last.XboxEnabled == value.XboxEnabled && s.last.XboxError == value.XboxError && slices.Equal(s.last.Devices, value.Devices) {
+	s.status.BatteryKnown = s.input.BatteryKnown
+	s.status.Battery = s.input.BatteryPercent
+	s.status.Charging = s.input.Charging
+	s.status.Full = s.input.Full
+	if s.status != s.lastStatus {
+		s.lastStatus = s.status
+		sendLatest(s.manager.statuses, s.status)
+	}
+
+	if s.ui != nil && s.ui == s.manager.ui.Load() && s.uiTick == nil && s.uiChanged() {
+		if s.uiTimer == nil {
+			s.uiTimer = time.NewTimer(time.Second / 60)
+		} else {
+			s.uiTimer.Reset(time.Second / 60)
+		}
+		s.uiTick = s.uiTimer.C
+	}
+}
+
+func (s *controllerSession) updateSubscription() {
+	subscription := s.manager.ui.Load()
+	if subscription == s.ui {
 		return
 	}
-	value.Devices = slices.Clone(value.Devices)
-	s.last = value
-	s.published = true
+	if s.uiTimer != nil {
+		s.uiTimer.Stop()
+	}
+	s.uiTick = nil
+	s.ui = subscription
+	s.lastUI = ControllerSnapshot{}
+	if subscription != nil {
+		s.sendSnapshot()
+	}
+}
 
+func (s *controllerSession) uiChanged() bool {
+	return s.status.Selected != s.lastUI.Selected || s.status.Connected != s.lastUI.Connected ||
+		s.inputErr != s.lastUI.Error || visibleInput(s.input) != visibleInput(s.lastUI.Input) ||
+		!slices.Equal(s.devices, s.lastUI.Devices)
+}
+
+func visibleInput(input ds4.InputState) ds4.InputState {
+	input.PowerConnected = false
+	for i, point := range input.Touches {
+		if !point.Active {
+			input.Touches[i] = ds4.TouchPoint{}
+		}
+	}
+	return input
+}
+
+func (s *controllerSession) sendSnapshot() {
+	if s.ui == nil || s.ui != s.manager.ui.Load() {
+		return
+	}
+	// Device lists are replaced on discovery and are read-only to subscribers.
+	s.lastUI = ControllerSnapshot{
+		Devices:   s.devices,
+		Selected:  s.status.Selected,
+		Connected: s.status.Connected,
+		Input:     s.input,
+		Error:     s.inputErr,
+	}
+	sendLatest(s.ui.updates, s.lastUI)
+}
+
+// sendLatest replaces the pending value in a single-producer, one-slot channel.
+func sendLatest[T any](updates chan T, value T) {
 	select {
-	case s.manager.updates <- value:
+	case updates <- value:
 	default:
 		select {
-		case <-s.manager.updates:
+		case <-updates:
 		default:
 		}
-		s.manager.updates <- value
+		updates <- value
 	}
 }

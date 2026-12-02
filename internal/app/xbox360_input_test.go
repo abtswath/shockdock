@@ -38,10 +38,10 @@ func TestXboxInputRetriesLatestReportWhenUSBQueueIsEmpty(t *testing.T) {
 
 	first := vigembus.Report{Buttons: vigembus.A}
 	latest := vigembus.Report{Buttons: vigembus.B}
-	s.snapshot.Input.Buttons = ds4.Cross
+	s.input.Buttons = ds4.Cross
 	s.changeXbox360(xbox360Change{revision: 1, target: target})
 	s.submitXbox360(latest)
-	if !s.snapshot.XboxEnabled || s.snapshot.XboxError != "" || target.closed || s.xboxInput != (vigembus.Report{}) || !slices.Equal(target.reports, []vigembus.Report{first}) {
+	if !s.status.XboxEnabled || s.status.XboxError != "" || target.closed || s.xboxInput != (vigembus.Report{}) || !slices.Equal(target.reports, []vigembus.Report{first}) {
 		t.Fatal("an empty USB queue at startup failed to enable the virtual controller or acknowledged an undelivered report")
 	}
 
@@ -59,13 +59,13 @@ func TestXboxInputRetriesLatestReportWhenUSBQueueIsEmpty(t *testing.T) {
 	waitFor(t, s.xboxRetry)
 	target.err = nil
 	s.retryXbox360Input()
-	if s.xboxInput != (vigembus.Report{}) || !s.snapshot.XboxEnabled {
+	if s.xboxInput != (vigembus.Report{}) || !s.status.XboxEnabled {
 		t.Fatal("retry did not release held buttons after disconnecting the DS4")
 	}
 
 	target.err = errors.New("driver disconnected")
 	s.submitXbox360(first)
-	if s.snapshot.XboxEnabled || s.snapshot.XboxError == "" || !target.closed || s.xboxRetry != nil {
+	if s.status.XboxEnabled || s.status.XboxError == "" || !target.closed || s.xboxRetry != nil {
 		t.Fatal("fatal driver error did not close the target")
 	}
 }

@@ -19,7 +19,6 @@ const (
 	xboxChecking
 	xboxConfirm
 	xboxDownloading
-	xboxInstalling
 	xboxClosing
 )
 
@@ -44,7 +43,7 @@ func (a *App) xboxSwitch(c *ui.Context) {
 }
 
 func (a *App) xboxInstallDialog(c *ui.Context) {
-	if a.xboxStage != xboxConfirm && a.xboxStage != xboxDownloading && a.xboxStage != xboxInstalling {
+	if a.xboxStage != xboxConfirm && a.xboxStage != xboxDownloading {
 		return
 	}
 	t := c.Theme()
@@ -58,17 +57,23 @@ func (a *App) xboxInstallDialog(c *ui.Context) {
 				ui.PrimaryButton(c, "是").Disabled(!a.ready()).OnClick(a.installXbox360Driver)
 			})
 		case xboxDownloading:
+			a.xboxProgressMu.Lock()
+			progress := a.xboxProgress
+			a.xboxProgressMu.Unlock()
+			if progress.Total > 0 && progress.Received == progress.Total {
+				ui.Text(c, "正在安装 ViGEmBus…")
+				ui.Progress(c, -1).Label("ViGEmBus 安装进度").WidthPercent(100)
+				return
+			}
+			c.After(time.Second / 30)
 			value := -1.0
 			label := "正在下载 ViGEmBus…"
-			if a.xboxProgress.Total > 0 {
-				value = float64(a.xboxProgress.Received) / float64(a.xboxProgress.Total)
+			if progress.Total > 0 {
+				value = float64(progress.Received) / float64(progress.Total)
 				label = fmt.Sprintf("正在下载 ViGEmBus… %.0f%%", value*100)
 			}
 			ui.Text(c, label)
 			ui.Progress(c, value).Label("ViGEmBus 下载进度").WidthPercent(100)
-		case xboxInstalling:
-			ui.Text(c, "正在安装 ViGEmBus…")
-			ui.Progress(c, -1).Label("ViGEmBus 安装进度").WidthPercent(100)
 		}
 	}).Width(t.Space(88)).Label("ViGEmBus 驱动")
 	if !open {
@@ -84,7 +89,7 @@ func (a *App) declineXboxInstall() {
 }
 
 func (a *App) startXbox360(restore bool) {
-	if !a.canToggleXbox360() {
+	if a.xboxStage != xboxIdle || (restore && !a.status.Connected) || (!restore && !a.ready()) {
 		return
 	}
 	a.xboxRevision++
@@ -132,25 +137,16 @@ func (a *App) installXbox360Driver() {
 		return
 	}
 	revision := a.xboxRevision
-	var owner uintptr
-	if a.window != nil {
-		owner = a.window.NativeHandle()
-	}
 	a.xboxStage = xboxDownloading
+	a.xboxProgressMu.Lock()
 	a.xboxProgress = vigembus.DownloadProgress{}
+	a.xboxProgressMu.Unlock()
 	a.invalidate()
 	a.runXboxOperation(func() {
-		err := vigembus.InstallLatest(a.Context, owner, func(progress vigembus.DownloadProgress) {
-			mygo.RunOnMain(func() {
-				if a.Context.Err() != nil || revision != a.xboxRevision || a.xboxStage != xboxDownloading {
-					return
-				}
-				a.xboxProgress = progress
-				if progress.Received == progress.Total {
-					a.xboxStage = xboxInstalling
-				}
-				a.invalidate()
-			})
+		err := vigembus.InstallLatest(a.Context, 0, func(progress vigembus.DownloadProgress) {
+			a.xboxProgressMu.Lock()
+			a.xboxProgress = progress
+			a.xboxProgressMu.Unlock()
 		})
 		if err == nil {
 			err = a.connectXbox360(revision)
@@ -212,23 +208,23 @@ func (a *App) failXboxAttempt(err error) {
 	a.showError(a.xboxError)
 }
 
-func (a *App) applyXboxSnapshot(snapshot ControllerSnapshot) {
-	if a.xboxRevision == 0 || snapshot.XboxRevision != a.xboxRevision {
+func (a *App) applyXboxStatus(status controllerStatus) {
+	if a.xboxRevision == 0 || status.XboxRevision != a.xboxRevision {
 		return
 	}
-	if snapshot.XboxError != "" {
-		if snapshot.XboxError != a.xboxError || a.xboxStage != xboxIdle || a.xboxOn {
-			a.failXboxAttempt(errors.New(snapshot.XboxError))
+	if status.XboxError != "" {
+		if status.XboxError != a.xboxError || a.xboxStage != xboxIdle || a.xboxOn {
+			a.failXboxAttempt(errors.New(status.XboxError))
 		}
 		return
 	}
-	if a.xboxStage == xboxClosing && !snapshot.XboxEnabled {
+	if a.xboxStage == xboxClosing && !status.XboxEnabled {
 		a.xboxStage = xboxIdle
 		a.xboxOn = false
 		a.invalidate()
 		return
 	}
-	if snapshot.XboxEnabled && (a.xboxStage == xboxChecking || a.xboxStage == xboxDownloading || a.xboxStage == xboxInstalling) {
+	if status.XboxEnabled && (a.xboxStage == xboxChecking || a.xboxStage == xboxDownloading) {
 		next := a.settings
 		next.EmulateXbox360 = true
 		if !a.settings.EmulateXbox360 && !a.updateSettings(next) {

@@ -16,6 +16,7 @@ var idleDisconnectOptions = [...]int{5, 10, 15, 30}
 type settings struct {
 	AutoDisconnectMinutes int  `json:"autoDisconnectMinutes"`
 	EmulateXbox360        bool `json:"emulateXbox360"`
+	StartInTray           bool `json:"startInTray,omitempty"`
 }
 
 func loadSettings(path string) (settings, error) {
